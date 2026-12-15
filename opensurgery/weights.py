@@ -100,6 +100,28 @@ def transform(values, edit):
     raise ValueError("Unknown weight operation")
 
 
+def preview(files, catalog, edits):
+    """Show the first four values per edit, including overlapping earlier operations."""
+    for i, edit in enumerate(edits):
+        validate(edit, catalog)
+        tensor, start = edit["tensor"], edit["start"]
+        entry = catalog[tensor]
+        count = min(4, edit["count"])
+        values = np.array(sample_slice(files[entry["file"]], tensor, start, count), dtype=np.float64)
+        positions = np.arange(start, start + count)
+        for previous in edits[: i + 1]:
+            if previous["tensor"] != tensor:
+                continue
+            lo = previous["start"]
+            mask = (positions >= lo) & (positions < lo + previous["count"])
+            before = values.tolist()
+            with np.errstate(over="ignore", invalid="ignore"):
+                values[mask] = transform(values[mask], previous).astype(DTYPES[entry["dtype"]])
+            if not np.isfinite(values).all():
+                raise ValueError("Nonfinite value in proposed edit preview")
+        yield before, values.tolist()
+
+
 def apply(path, edit, device="cpu"):
     offset, meta = header(path)
     validate(edit, meta)

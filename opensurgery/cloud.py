@@ -16,7 +16,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-from .storage import safe_name, save
+from .storage import SAVE_LOCK, safe_name, save
 
 PACKAGE = Path(__file__).parent.resolve()
 BASE = "https://cloud.lambda.com/api/v1/"
@@ -128,11 +128,11 @@ def quotes(offers, files, mode, *, edits=(), minutes=15, transfer_mib_s=15):
         raise ValueError("Runtime and transfer speed must be positive and finite")
     size = sum(p.stat().st_size for p in files.values())
     # Inference holds the model plus caches on one GPU. Edits stream bounded blocks.
-    inference = mode in ("evaluation", "baseline", "investigation")
+    inference = mode in ("evaluation", "baseline", "investigation", "surgery with replay")
     required = max(4, math.ceil(size / GIB * 1.35 + 2)) if inference else 4
     changed = sum(files[shard].stat().st_size for shard in edits)
-    staged_bytes = size if mode in ("baseline", "investigation") else 2 * size
-    transferred = staged_bytes + (changed if mode == "surgery" else 0)
+    staged_bytes = size if mode in ("baseline", "investigation", "surgery with replay") else 2 * size
+    transferred = staged_bytes + (changed if mode in ("surgery", "surgery with replay") else 0)
     total_minutes = 8 + minutes + transferred / (transfer_mib_s * 1024**2 * 60)
     rows = []
     known = {"a10": 24, "a100": 40, "a6000": 48, "h100": 80, "gh200": 96, "h200": 141, "b200": 180}
@@ -203,8 +203,83 @@ def close_lease(session, state, cloud, timeout=180):
     save(session / "session.json", state)
 
 
+class RentalBudget:
+    """A single launch clock, even when the operator changes the spending limit."""
+
+    def __init__(self, session, state, expire):
+        self.path = session / "session.json"
+        self.state = state
+        self.lease = state["lease"]
+        self.start = time.monotonic()
+        self.expire = expire
+        self.lock = threading.Lock()
+        self.timer = None
+        self.expired = False
+
+    def deadline(self, amount):
+        return self.start + 3600 * amount / self.lease["hourly_usd"]
+
+    def arm(self, amount):
+        def fire():
+            with self.lock:
+                if self.timer is not timer or self.expired:
+                    return
+                self.expired = True
+            self.expire()
+
+        delay = min(threading.TIMEOUT_MAX, max(0, self.deadline(amount) - time.monotonic()))
+        timer = threading.Timer(delay, fire)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def start_watchdog(self):
+        with self.lock:
+            self.timer = self.arm(self.lease["budget_usd"])
+
+    def change(self, value):
+        amount = budget_usd(value)
+        with SAVE_LOCK, self.lock:
+            old = self.lease["budget_usd"]
+            now = time.monotonic()
+            if (
+                not self.timer
+                or self.expired
+                or now >= self.deadline(old)
+                or self.state.get("lease") is not self.lease
+                or self.state["gpu"] != "Running"
+            ):
+                raise ValueError("This rental is no longer available for budget changes.")
+            if now >= self.deadline(amount) or amount <= rental_cost(self.lease)[1]:
+                raise ValueError("Choose a total above current spend or pause to shut down.")
+            if old == amount:
+                return
+            changes = [
+                *self.lease.get("budget_changes", []),
+                {"at": time.time(), "from_usd": old, "to_usd": amount},
+            ]
+            updated = dict(self.lease, budget_usd=amount, budget_changes=changes)
+            replacement = self.arm(amount)
+            try:
+                save(self.path, dict(self.state, gpu_budget_usd=amount, lease=updated))
+            except BaseException:
+                replacement.cancel()
+                raise
+            self.state["gpu_budget_usd"] = amount
+            self.lease.update(updated)
+            self.timer.cancel()
+            self.timer = replacement
+
+    def close(self):
+        with self.lock:
+            timer, self.timer = self.timer, None
+        if timer:
+            timer.cancel()
+            timer.join()
+
+
 @contextlib.contextmanager
-def rental(session, state, cloud, quote, ssh_name, *, on_limit=None):
+def rental(session, state, cloud, quote, ssh_name, *, on_limit=None, on_budget=None):
     if state.get("lease"):
         raise ValueError("Recover the prior rental before launching")
     if time.time() - quote["timestamp"] > 300:
@@ -221,9 +296,21 @@ def rental(session, state, cloud, quote, ssh_name, *, on_limit=None):
     ):
         raise ValueError("The rental estimate exceeds the approved GPU budget or has an invalid rate.")
     lease = {"name": name, "started_at": time.time(), "hourly_usd": rate, "budget_usd": budget}
-    budget_deadline = time.monotonic() + 3600 * budget / rate
-    timer = None
     state.update(lease=lease, gpu="Booting")
+
+    # Surgeon requests, transfers and generation can block the main thread.
+    def expire():
+        try:
+            if on_limit:
+                on_limit()
+        finally:
+            try:
+                cloud.terminate(lease["id"])
+            except (OSError, RuntimeError, ValueError):
+                # close_lease confirms termination or leaves recovery information.
+                pass
+
+    budget_control = RentalBudget(session, state, expire)
     save(session / "session.json", state)
     try:
         try:
@@ -235,29 +322,10 @@ def rental(session, state, cloud, quote, ssh_name, *, on_limit=None):
             raise
         state["lease"]["id"] = ident
         save(session / "session.json", state)
-        expired = threading.Event()
-
-        # Surgeon requests, transfers and generation can block the main thread.
-        def expire():
-            expired.set()
-            try:
-                if on_limit:
-                    on_limit()
-            finally:
-                try:
-                    cloud.terminate(ident)
-                except (OSError, RuntimeError, ValueError):
-                    # close_lease below confirms termination or leaves recovery information.
-                    pass
-
-        delay = min(threading.TIMEOUT_MAX, max(0, budget_deadline - time.monotonic()))
-        watchdog = threading.Timer(delay, expire)
-        watchdog.daemon = True
-        watchdog.start()
-        timer = watchdog
+        budget_control.start_watchdog()
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
-            if expired.is_set():
+            if budget_control.expired:
                 raise TimeoutError("GPU budget reached during startup")
             record = cloud.lookup(ident)
             if record["status"] == "active" and record.get("ip"):
@@ -267,15 +335,15 @@ def rental(session, state, cloud, quote, ssh_name, *, on_limit=None):
             time.sleep(4)
         else:
             raise TimeoutError("Lambda boot timed out")
-        if expired.is_set():
+        if budget_control.expired:
             raise TimeoutError("GPU budget reached during startup")
         state["gpu"] = "Running"
         save(session / "session.json", state)
+        if on_budget:
+            on_budget(budget_control)
         yield record
     finally:
-        if timer:
-            timer.cancel()
-            timer.join()
+        budget_control.close()
         close_lease(session, state, cloud)
 
 
@@ -316,7 +384,8 @@ def checked_comparison(result, experiment):
     def magnitude(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
-    if experiment:
+    screening = bool(experiment and experiment.get("screen"))
+    if experiment and not screening:
         delta = result.get("max_abs_logit_delta")
         if not isinstance(delta, list) or len(delta) != 2 or not all(map(magnitude, delta)):
             raise ValueError("Missing or invalid next-token measurements")
@@ -336,16 +405,19 @@ def checked_comparison(result, experiment):
         or len(traces[0]) != len(traces[1])
     ):
         raise ValueError("Missing or invalid paired activation traces")
-    candidates = result.get("candidates")
+    candidates = result.get("shortlist", result.get("candidates"))
     if not isinstance(candidates, list):
         raise ValueError("Missing activation candidates")
-    kinds = ["head", "neuron"]
+    kinds = ["head", "neuron"] * (4 if "shortlist" in result else 1)
+    seen = set()
+    best = {}
     for c in candidates:
         if (
             not isinstance(c, dict)
             or c.get("kind") not in kinds
             or not isinstance(c.get("projection"), str)
             or not c["projection"]
+            or c["projection"] in seen
             or type(c.get("index")) is not int
             or c["index"] < 0
             or type(c.get("width")) is not int
@@ -353,8 +425,19 @@ def checked_comparison(result, experiment):
             or not magnitude(c.get("rms_difference"))
         ):
             raise ValueError("Invalid activation candidate")
+        if screening:
+            delta = c.get("screen_delta")
+            if not isinstance(delta, list) or len(delta) != 2 or not all(map(magnitude, delta)):
+                raise ValueError("Missing or invalid screening measurements")
+        elif "screen_delta" in c:
+            raise ValueError("Unexpected screening measurements")
+        seen.add(c["projection"])
         kinds.remove(c["kind"])
-    return {"answers": answers, "layer_rms": traces, "candidates": candidates}
+        best.setdefault(c["kind"], c)
+    row = {"answers": answers, "layer_rms": traces, "candidates": list(best.values())}
+    if "shortlist" in result:
+        row["shortlist"] = candidates
+    return row
 
 
 class Remote:

@@ -37,12 +37,12 @@ def trace_prompt(model, batch):
             stack.callback(module.register_forward_pre_hook(capture(name)).remove)
         out = model(**batch, output_hidden_states=True, use_cache=False)
     rms = torch.stack([h[0, -1].float().square().mean().sqrt() for h in out.hidden_states])
-    return activations, rms.tolist()
+    return activations, rms.tolist(), out.logits[0, -1].float().clone()
 
 
 def contrasts(model, left, right):
     # Compare components at the final prompt token, before any answer was generated.
-    best = {}
+    ranked = {"head": [], "neuron": []}
     for name, module, kind in projections(model):
         if name not in left or name not in right:
             continue
@@ -53,18 +53,20 @@ def contrasts(model, left, right):
                 continue
         diff = (left[name] - right[name]).reshape(-1, width)
         score, index = diff.square().mean(dim=1).sqrt().max(dim=0)
-        delta = score.item()
-        if kind in best and delta <= best[kind]["rms_difference"]:
-            continue
-        best[kind] = {
-            "kind": kind,
-            "projection": name,
-            "index": index.item(),
-            "width": width,
-            "weight_input_axis": 1 if isinstance(module, torch.nn.Linear) else 0,
-            "rms_difference": delta,
-        }
-    return list(best.values())
+        ranked[kind].append(
+            {
+                "kind": kind,
+                "projection": name,
+                "index": index.item(),
+                "width": width,
+                "weight_input_axis": 1 if isinstance(module, torch.nn.Linear) else 0,
+                "rms_difference": score.item(),
+            }
+        )
+    # Keep distinct layers represented without another forward pass.
+    return [
+        c for group in ranked.values() for c in sorted(group, key=lambda c: -c["rms_difference"])[:4]
+    ]
 
 
 @contextmanager
@@ -115,7 +117,7 @@ def measure(tokenizer, model, prompts, experiment):
     batches = [patient.prepare_input(tokenizer, model, prompt, 2048)[0] for prompt in prompts]
     result = {}
     with ExitStack() as stack:
-        if experiment:
+        if experiment and not experiment.get("screen"):
             before = [
                 model(**batch, use_cache=False).logits[0, -1].float().clone() for batch in batches
             ]
@@ -130,8 +132,26 @@ def measure(tokenizer, model, prompts, experiment):
             ]
         else:
             traces = [trace_prompt(model, batch) for batch in batches]
-            result["layer_rms"] = [rms for _, rms in traces]
-            result["candidates"] = contrasts(model, traces[0][0], traces[1][0])
+            result["layer_rms"] = [trace[1] for trace in traces]
+            shortlist = contrasts(model, traces[0][0], traces[1][0])
+            if experiment and experiment.get("screen"):
+                # Each hook lives for two prompt passes only. No autoregressive
+                # decoding or model reload is needed for this first pass.
+                for candidate in shortlist:
+                    with ablate(model, candidate):
+                        candidate["screen_delta"] = [
+                            (model(**batch, use_cache=False).logits[0, -1].float() - trace[2])
+                            .abs()
+                            .max()
+                            .item()
+                            for batch, trace in zip(batches, traces, strict=True)
+                        ]
+                shortlist.sort(key=lambda c: -max(c["screen_delta"]))
+            result["shortlist"] = shortlist
+            best = {}
+            for c in shortlist:
+                best.setdefault(c["kind"], c)
+            result["candidates"] = list(best.values())
         result["answers"] = [patient.generate(tokenizer, model, prompt) for prompt in prompts]
     return result
 

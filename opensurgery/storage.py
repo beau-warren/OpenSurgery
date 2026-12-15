@@ -4,11 +4,13 @@ import json
 import os
 import re
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
 ROOT = Path.cwd()
 HOME = ROOT / ".opensurgery"
+SAVE_LOCK = threading.RLock()
 KEYS = {
     "GITHUB_TOKEN": ("GitHub", "GITHUB_KEY"),
     "WANDB_API_KEY": ("Weights & Biases",),
@@ -40,7 +42,9 @@ def write_file(path, data):
 
 
 def save(path, data):
-    write_file(path, (json.dumps(data, indent=2, allow_nan=False) + "\n").encode())
+    # The UI may update the rental cap while the worker saves a checkpoint.
+    with SAVE_LOCK:
+        write_file(path, (json.dumps(data, indent=2, allow_nan=False) + "\n").encode())
 
 
 def read(path, default=None):

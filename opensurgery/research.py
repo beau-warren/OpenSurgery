@@ -1,0 +1,313 @@
+"""Offline, script-free reports derived from the saved measurements."""
+
+import re
+from difflib import SequenceMatcher
+from html import escape
+
+from .storage import write_file
+
+
+def describe_edit(edit, index):
+    start, count = edit["start"], edit["count"]
+    positions = str(start) if count == 1 else f"{start}–{start + count - 1}"
+    action = {"scale": "multiply by", "add": "add", "set": "set to"}[edit["op"]]
+    return (
+        f"{index}. {edit['tensor']} [{positions}] · {action} {edit['value']}\nReason · {edit['reason']}"
+    )
+
+
+def totals(rounds, steps):
+    pairs = [row for r in rounds for row in r["results"]]
+    screens = sum("screen_delta" in c for row in pairs for c in row["baseline"].get("shortlist", []))
+    return [
+        ("Prompt pairs", len(pairs)),
+        ("Quick tests", screens),
+        ("Full reply tests", sum(len(row["tests"]) for row in pairs)),
+        ("Saved edits", len(steps)),
+    ]
+
+
+def response_counts(cases):
+    counts = []
+    for role in ("target", "control"):
+        group = [c for c in cases if c["role"] == role]
+        changed = sum(c["original"] != c["edited"] for c in group)
+        counts.append(f"{changed}/{len(group)} {role} replies changed")
+    return " · ".join(counts)
+
+
+def explain(state, verdict, grades, rounds, cases):
+    plan = state.get("plan") or {}
+    rows = [
+        "RESEARCH SUMMARY",
+        "Goal · " + state["goal"],
+        " → ".join(f"{label} {n}" for label, n in totals(rounds, state["steps"])),
+        "Findings · " + (verdict.get("evidence") or plan.get("evidence") or "Awaiting measurements."),
+    ]
+    if verdict.get("components"):
+        rows.append("Where · " + verdict["components"])
+    if cases:
+        rows.append(response_counts(cases))
+        example = next((c for c in cases if c["edited"] != c["original"]), cases[0])
+        rows.extend(
+            [
+                f"Pair {example['pair']} · {example['role']} · {example['prompt']}",
+                "Before · " + example["original"],
+                "After · " + example["edited"],
+            ]
+        )
+    for i, step in enumerate(state["steps"], 1):
+        audit = step["audit"]
+        rows.append(describe_edit(step["edit"], i))
+        rows.append(f"{audit['changed']} weights changed · sample {audit['before']} → {audit['after']}")
+    rows.extend(
+        f"{key.title()} · {item['cases']} graded · {item['original']:.2f} → {item['edited']:.2f} out of 4"
+        for key, item in grades.items()
+    )
+    if not grades:
+        rows.append(
+            "No graded comparison on unseen prompts. Any improvement in behavior is unverified."
+        )
+    if verdict.get("safety"):
+        rows.append("Risks · " + verdict["safety"])
+    return "\n".join(rows)
+
+
+def differences(before, after):
+    """Mark changed words without losing the original spelling or whitespace."""
+    if before == after:
+        return escape(before), escape(after)
+    left, right = (re.findall(r"\w+|\s+|[^\w\s]", s) for s in (before, after))
+    original, edited = [], []
+    for tag, i, j, k, m in SequenceMatcher(None, left, right).get_opcodes():
+        a, b = escape("".join(left[i:j])), escape("".join(right[k:m]))
+        original.append(f"<del>{a}</del>" if tag != "equal" and a else a)
+        edited.append(f"<ins>{b}</ins>" if tag != "equal" and b else b)
+    return "".join(original), "".join(edited)
+
+
+def response_table(cases):
+    def gaps(case):
+        prior, new = case.get("original_layer_rms", []), case.get("edited_layer_rms", [])
+        if not prior or len(prior) != len(new):
+            return []
+        return [abs(a - b) for a, b in zip(prior, new, strict=True)]
+
+    scale = max((v for case in cases for v in gaps(case)), default=0)
+    for i, case in enumerate(cases, 1):
+        if "original" not in case or "edited" not in case:
+            continue
+        title = f"Pair {case['pair']} · {case['role']}" if "pair" in case else f"Held-out prompt {i}"
+        status = "Changed" if case["original"] != case["edited"] else "Identical"
+        before, after = differences(case["original"], case["edited"])
+        yield (
+            f"<article><small>{escape(title)} · {status}</small>"
+            f"<p><strong>{escape(case['prompt'])}</strong></p>"
+            f'<p class="caption">Criterion · {escape(case.get("rubric", ""))}</p>'
+            '<div class="columns">'
+            f"<section><small>Before</small><p>{before}</p></section>"
+            f"<section><small>After</small><p>{after}</p></section></div>"
+        )
+        if delta := gaps(case):
+            peak = max(delta)
+            yield '<div class="trace">'
+            for index, value in enumerate(delta):
+                height = 100 * value / scale if scale else 0
+                yield f'<div style="height:{height:.3f}%" title="State {index} · {value:.6g}"></div>'
+            yield "</div>"
+            label = f"Peak {peak:.5g} at state {delta.index(peak)}" if peak else "No measured change"
+            yield f'<p class="caption">RMS difference · states 0–{len(delta) - 1} · {label} · scale 0–{scale:.5g}</p>'
+        yield "</article>"
+
+
+STYLE = """
+*{box-sizing:border-box}
+body{margin:0;background:#f6f5f0;color:#192424;font:16px/1.55 system-ui,sans-serif}
+main,header div{max-width:1000px;margin:auto;padding:28px clamp(18px,5vw,58px)}
+header{background:#141e20;color:white;border-bottom:4px solid #df5046}
+header b{display:inline-block;padding:5px 9px;background:#e24e40;border-radius:7px;margin-right:12px}
+header span,small{font:700 12px/1.5 monospace;letter-spacing:.08em;text-transform:uppercase}
+h1,h2{font-family:Georgia,"Times New Roman",serif}
+h1{margin:.6em 0 .2em;font-size:clamp(28px,5vw,46px);line-height:1.12;letter-spacing:-.025em}
+h2{margin:36px 0 14px;font-size:26px;letter-spacing:-.02em;border-top:1px solid #b8c4bf;padding-top:14px}
+.abstract{font:19px/1.6 Georgia,serif;border-left:4px solid #087e72;padding-left:20px}
+.columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.columns section{border-top:2px solid #cad6d2;padding-top:10px}
+.caption{font-size:14px;color:#435556}
+del,ins{text-decoration:none;color:#152b29}
+del{background:#ffdfd8}ins{background:#baf3e2}
+.trace{height:64px;display:flex;gap:2px;align-items:end;border-bottom:1px solid #91a4a2;background:#f5f7f6}
+.trace div{flex:1;background:#16776e}
+@media(max-width:680px){.columns{grid-template-columns:1fr}}
+article,.flow{padding:22px;border-radius:13px;background:white;border:1px solid #d7dcd7;margin:12px 0}
+p{margin:6px 0 14px;white-space:pre-wrap}
+body{overflow-wrap:anywhere}
+.flow,.sample{display:flex;gap:16px;justify-content:space-between;align-items:center}
+.flow strong{display:block;font-size:30px;color:#006e64}
+.flow div{flex:1;text-align:center}
+.arrow{font-size:24px;color:#a6362d}
+.track{border-radius:5px;background:#e5ebe8;height:14px;margin:.6em 0;overflow:hidden}
+.bar{height:100%;background:#087e72}
+small{color:#47605c}code{font-size:14px;color:#304e4c;white-space:pre-wrap}
+.sample{background:#f4f6f5;border-radius:8px;padding:14px}
+.sample div{flex:1;min-width:0}
+.notice{border-left:4px solid #ce493b;padding:10px 15px;background:#fff0eb}
+@media(max-width:620px){.flow,.sample{flex-direction:column;gap:6px}.arrow{transform:rotate(90deg)}}
+@media print{article,.flow{break-inside:avoid}body{background:white}*{print-color-adjust:exact}}
+"""
+
+
+def write_visual(session, state, verdict, grades, rounds, replay, held_out):
+    def text(value):
+        return escape(str(value))
+
+    def bar(value, maximum):
+        width = min(100, max(0, 100 * value / max(1, maximum)))
+        return f'<div class="track"><div class="bar" style="width:{width:.3f}%"></div></div>'
+
+    arrow = '<span class="arrow" aria-hidden="true">→</span>'
+    flow = arrow.join(
+        f"<div><strong>{n}</strong>{label}</div>" for label, n in totals(rounds, state["steps"])
+    )
+    plan = state.get("plan") or {}
+    evidence = verdict.get("evidence") or plan.get("evidence") or "Awaiting measurements."
+    cases = replay.get("cases", [])
+    start = replay.get("before", {}).get("step_count", 0)
+    surgeon = state["surgeon"]
+    parts = [
+        '<!doctype html><html lang="en"><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">""",
+        f"<title>OpenSurgery · {text(state['name'])}</title><style>{STYLE}</style>",
+        "<body><header><div><b>OS</b><span>OpenSurgery / Mechanistic interpretability</span>",
+        f"<h1>Weight interventions in {text(state['patient'])}</h1>",
+        f"{text(state['name'])} · {text(state.get('status', 'Local'))} · Surgeon {text(surgeon['model'])}</div></header>",
+        f'<main><small>Abstract</small><p class="abstract">{text(evidence)}</p>',
+        "<h2>1. Research question</h2>",
+        f"<p>{text(state['goal'])}</p><small>Hypothesis</small><p>{text(plan.get('hypothesis', 'Pending'))}</p>",
+        "<h2>2. Methods</h2>",
+        (
+            f'<div class="flow">{flow}</div><p class="caption">Figure 1. Session totals across all rounds. '
+            "A quick test masks a single component and measures the immediate prediction. "
+            "A full test generates answers to both prompts.</p>"
+        ),
+        (
+            "<p>For matched prompts we compare activity at the final input token across layers. "
+            "We rank attention heads and individual units by differences in activation strength. "
+            "A temporary mask isolates a component during generation without saving a weight change. "
+            "This can reveal sensitivity, but cannot establish that the component alone causes a behavior.</p>"
+        ),
+        "<h2>3. Mechanistic evidence</h2><article>",
+    ]
+    if replay:
+        r = rounds[replay["round"] - 1]
+        proposal = r["proposal"]
+        parts.extend(
+            [
+                f"<small>Round {replay['round']} · Expected result</small><p>{text(proposal['expected'])}</p>",
+                f"<small>Evidence against</small><p>{text(proposal['falsifier'])}</p>",
+            ]
+        )
+        for i, row in enumerate(r["results"], 1):
+            for test in row["tests"]:
+                exp = test["experiment"]
+                if "ablate" in exp:
+                    c = exp["ablate"]
+                    label = f"Masked {c['projection']} · {c['kind']} {c['index']}"
+                else:
+                    label = "Temporary weight trial · " + exp["edit"]["tensor"]
+                delta = test["max_abs_logit_delta"]
+                changed = [
+                    "changed" if a != b else "identical"
+                    for a, b in zip(row["baseline"]["answers"], test["answers"], strict=True)
+                ]
+                parts.append(
+                    f'<p class="caption">Pair {i} · {text(label)}<br>'
+                    f"Largest next-token score shift · target {delta[0]:.4g} ({changed[0]} reply) · "
+                    f"control {delta[1]:.4g} ({changed[1]} reply)</p>"
+                )
+    for key, label in (("components", "Where"), ("information_flow", "How it might work")):
+        if verdict.get(key):
+            parts.append(f"<small>{label}</small><p>{text(verdict[key])}</p>")
+    parts.append("</article><h2>4. Weight changes and rationale</h2>")
+    if not state["steps"]:
+        parts.append("<p>No checkpoint edits have been saved.</p>")
+    else:
+        parts.append(
+            '<p class="caption">Figure 2. Each bar shows the share of selected weights that changed '
+            "after rounding. Arrows compare the first few values. Positions start at zero, inclusive.</p>"
+        )
+    for i, step in enumerate(state["steps"], 1):
+        audit, edit = step["audit"], step["edit"]
+        count, changed = edit["count"], audit["changed"]
+        parts.extend(
+            [
+                f"<article><code>{text(describe_edit(edit, i))}</code>",
+                bar(changed, count),
+                f"<p>{changed:,} of {count:,} changed · largest absolute change {audit['max_abs_delta']:.6g}</p>",
+                '<div class="sample">',
+                f"<div><small>Before</small><br><code>{text(audit['before'])}</code></div>{arrow}",
+                f"<div><small>After</small><br><code>{text(audit['after'])}</code></div></div></article>",
+            ]
+        )
+    parts.append("<h2>5. Before and after</h2>")
+    if cases:
+        parts.extend(
+            [
+                f"<p><strong>{response_counts(cases)}</strong></p>",
+                (
+                    f"<p>Round {replay['round']} · checkpoint {start} → checkpoint {len(state['steps'])}. "
+                    "Checkpoint numbers count saved edits. We kept the original unmasked replies and repeated the same prompts "
+                    "without conversation history or sampling. These examples informed the edits.</p>"
+                ),
+                (
+                    '<p class="caption">Figure 3. <del>Removed words</del> and <ins>added words</ins> are highlighted. '
+                    "Each chart shows the absolute before/after difference in root mean square (RMS) activation "
+                    "at the last input token, from the embedding through the layers. The charts share a vertical scale. "
+                    "A changed reply or a large activation shift does not by itself indicate improvement.</p>"
+                ),
+                *response_table(cases),
+            ]
+        )
+    else:
+        parts.append("<p>No paired research replies are available for this checkpoint.</p>")
+    parts.append("<h2>6. Independent evaluation</h2>")
+    if not grades:
+        parts.append(
+            '<p class="notice">No graded comparison on unseen prompts. '
+            "Changes to the weights alone cannot show whether the model improved.</p>"
+        )
+    for key, item in grades.items():
+        parts.append(f"<article><strong>{text(key.title())} · {item['cases']} graded</strong>")
+        for side in ("original", "edited"):
+            score = item[side]
+            parts.append(f"<p>{side.title()} · {score:.2f}/4</p>{bar(score, 4)}")
+        parts.append("</article>")
+    parts.extend(response_table(held_out))
+    parts.append("<h2>7. Interpretation and limitations</h2>")
+    if cases:
+        parts.append(
+            "<p>We recorded one answer per prompt on each checkpoint. These comparisons cannot "
+            "isolate the effect of any one weight when several values changed together.</p>"
+        )
+    for key, label in (
+        ("generalization", "Other prompts"),
+        ("capabilities", "Other skills"),
+        ("safety", "Risks"),
+    ):
+        if verdict.get(key):
+            parts.append(f"<small>{label}</small><p>{text(verdict[key])}</p>")
+    parts.extend(
+        [
+            "<h2>Reproducibility</h2>",
+            f"<p>Base revision · <code>{text(state.get('revision', 'Unknown'))}</code></p>",
+            f"<p>Planning data · {text(state.get('dataset') or 'No external dataset')}</p>",
+            (
+                '<p class="caption">Generation disables sampling and allows up to 2,048 new tokens subject to available '
+                "context. The local audit includes exact edit ranges, operators and SHA-256 checksums. "
+                "The session files retain research measurements separately from held-out results.</p>"
+            ),
+            "</main></body></html>",
+        ]
+    )
+    write_file(session / "research.html", "\n".join(parts).encode())

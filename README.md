@@ -31,6 +31,8 @@ On the first launch, you can add a desktop shortcut. You can also choose `/setti
 
 Press Enter to skip optional credentials during setup. Type `/` or `\` to browse commands. Filter by typing, choose with Enter or a mouse click, and cancel with Esc.
 
+Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to the start and End returns to live output. New messages leave your position alone while you read. Use F2 to switch between mouse navigation and native terminal selection for copying. Use `/history` for a summary of saved interviews, investigations and edits.
+
 | Setting | When to use it |
 | --- | --- |
 | `/surgeon` → `/subscriptions` | Sign in to a supported provider or enter your own surgeon API key. Choose a model with `/surgeon model`. |
@@ -47,15 +49,23 @@ Key entry is masked. Saved API keys are plain text in the local `.env` file with
 
    > When converting meters to centimeters, return only the number and unit. Preserve accuracy on other arithmetic tasks.
 
-4. Review the questions, controls, scoring criteria and proposed experiments. If the surgeon needs more evidence, use `/investigate` to discuss, accept, replace or reject the proposal.
-5. Select a rental quote and confirm the red launch prompt only when ready to incur GPU charges. The running GPU can stay available through interviews, temporary tests, discussion and approved edits. Review the exact tensor slices and risks before proceeding. Use **Pause session and shut down GPU** to stop.
-6. Choose **Evaluate on this GPU** or `/evaluate patient` to run a paired comparison. [Example evaluation cases](examples/heldout.jsonl) show the required JSONL format. Use independent prompts that the surgeon has not seen during planning. Review results with `/report`.
+4. Choose a quote and confirm the red launch prompt when ready to incur GPU charges. The quote estimates the first stage. With an integrated surgeon, `/run surgery` can interview the patient, inspect weights and run up to three diagnostic rounds covering 12 matched prompt pairs in total per run. The surgeon can screen four attention heads and four neurons from different layers per pair and retest earlier candidates. Temporary activation masks leave the checkpoint intact. Use `/pause & save checkpoint` to stop. Manual handoff providers still require you to relay their replies.
+5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. If the evidence remains inconclusive the surgeon stops without committing an edit. Use `/investigate` for individual experiment review, including any temporary weight trials.
+6. After the approved edits, the workbench repeats the supporting round's prompts on the new checkpoint, then releases the GPU. It saves the paper and technical audit locally. At the publication prompt, type `OPEN` to view the paper, press Enter to keep the model local, or type `UPLOAD` to publish to the displayed private Hugging Face repository. You can also use `/publish checkpoint` later.
+
+## Read the research paper
+
+Use `/report` to regenerate the summary and `/open research paper` to view the printable `research.html` file. The paper presents the research question, methods, evidence, weight changes and limitations. It compares the saved unmasked answers from before the edits with new answers to the same target and control prompts. Word highlights show differences. The charts show how activation magnitudes changed across layers. The local `report.md` audit includes the precise operations and shard hashes.
+
+The research prompts helped select the edits. To check generalization, run `/evaluate patient` on independent prompts. [Example evaluation cases](examples/heldout.jsonl) show the JSONL format. Held-out answers and scores appear separately in the report. Keep session files private because they include full prompts and responses.
 
 Weight changes are experimental. Keep the original checkpoint and test unrelated capabilities as well as the target behavior.
 
 ## Costs and recovery
 
 The suggested budget is **$5 per rental**. The header shows elapsed time and estimated spend, including startup, transfers, surgeon review and waiting time. Surgeon API charges are separate. While waiting for your input, OpenSurgery warns after **30 idle minutes** and saves locally and requests shutdown after **one hour**. Activity resets the idle timer.
+
+Use **F3** or `/budget` while a GPU is running, even while the surgeon is working. Enter a new total in USD and confirm it with Enter. Esc cancels. The total includes spending since launch, must exceed current estimated spend, and becomes this session's budget for later rentals. The original launch time and other sessions' defaults stay unchanged.
 
 The local budget timer can request shutdown sooner. Provider delays or a lost connection can increase the final charge. Keep the workbench online through termination. If interrupted, check the provider dashboard and use `/recover GPU`. Resume saved work with `/resume surgery session`.
 
