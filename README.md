@@ -51,9 +51,11 @@ Key entry is masked. Saved API keys are plain text in the local `.env` file with
 
    If a field is invalid, correct it at the same prompt. Your earlier answers are kept. After the session is saved, use `/run surgery` to retry interrupted preparation.
 
-4. Choose a quote and confirm the red launch prompt when ready to incur GPU charges. The quote estimates the first stage. With an integrated surgeon, `/run surgery` can interview the patient, inspect weights and run up to three diagnostic rounds covering 12 matched prompt pairs in total per run. The surgeon can screen four attention heads and four neurons from different layers per pair and retest earlier candidates. Temporary activation masks leave the checkpoint intact. Use `/pause & save checkpoint` to stop. Manual handoff providers still require you to relay their replies.
-5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. If the evidence remains inconclusive the surgeon stops without committing an edit. Use `/investigate` for individual experiment review, including any temporary weight trials.
-6. After the approved edits, the workbench repeats the supporting round's prompts on the new checkpoint, then releases the GPU. It saves the paper and technical audit locally. At the publication prompt, type `OPEN` to view the paper, press Enter to keep the model local, or type `UPLOAD` to publish to the displayed private Hugging Face repository. You can also use `/publish checkpoint` later.
+4. Choose a quote and confirm the red launch prompt when ready to incur GPU charges. The quote estimates the first stage. With an integrated surgeon, `/run surgery` can interview the patient, inspect tensor values, mask activations and try reversible weight changes until the surgeon proposes edits, recommends stopping or runs out of budget. There is no fixed total number of rounds or prompt pairs. Use `/pause & save checkpoint` to pause. Manual handoff providers still require you to relay their replies.
+5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. Use `/investigate` for individual experiment review.
+6. After the approved edits, the workbench repeats the supporting round's prompts on the new checkpoint. At **Terminate instance?**, choose **Yes** to release the GPU or **No** to keep working on the same rental. The workbench saves the paper and technical audit locally. At the publication prompt, type `OPEN` to view the paper, press Enter to keep the model local, or type `UPLOAD` to publish to the displayed private Hugging Face repository. You can also use `/publish checkpoint` later.
+
+The research worker loads the checkpoint read-only. Each round can compare up to 12 target/control pairs and test up to three independent weight changes of up to 4,096 values each. The worker restores the original values in memory after every test. Only your approval of the edit plan allows changes to a saved checkpoint. If the surgeon proposes the same experiment twice, the workbench asks for a different test and pauses if the repetition persists.
 
 ## Read the research paper
 
@@ -65,11 +67,11 @@ Weight changes are experimental. Keep the original checkpoint and test unrelated
 
 ## Costs and recovery
 
-The suggested budget is **$5 per rental**. The header shows elapsed time and estimated spend, including startup, transfers, surgeon review and waiting time. Surgeon API charges are separate. While waiting for your input, OpenSurgery warns after **30 idle minutes** and saves locally and requests shutdown after **one hour**. Activity resets the idle timer.
+The suggested budget is **$5 per rental**. The header shows elapsed time, estimated spend and minutes left at the current rate, including startup, transfers, surgeon review and waiting time. Surgeon API charges are separate. While waiting for your input, OpenSurgery warns after **30 idle minutes** and saves locally and requests shutdown after **one hour**. Activity resets the idle timer.
 
 Use **F3** or `/budget` while a GPU is running, even while the surgeon is working. Enter a new total in USD and confirm it with Enter. Esc cancels. The total includes spending since launch, must exceed current estimated spend, and becomes this session's budget for later rentals. The original launch time and other sessions' defaults stay unchanged.
 
-The local budget timer can request shutdown sooner. Provider delays or a lost connection can increase the final charge. Keep the workbench online through termination. If interrupted, check the provider dashboard and use `/recover GPU`. Resume saved work with `/resume surgery session`.
+The shutdown prompt also appears when research finishes or you pause. **No** keeps billing active and opens a menu for continued research, discussion or shutdown. The original timer stays in effect. Budget exhaustion, the one-hour idle cutoff, exiting the app and unrecoverable failures still trigger cleanup without waiting for input. Provider delays or a lost connection can increase the final charge. Keep the workbench online through termination. If interrupted, check the provider dashboard and use `/recover GPU`. Resume saved work with `/resume surgery session`.
 
 ## Updates
 

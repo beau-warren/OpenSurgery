@@ -508,7 +508,11 @@ def audit_report(session, state):
                         c = trial["ablate"]
                         operation = f"zero {c['kind']} {c['index']} in `{c['projection']}`"
                     else:
-                        operation = "temporary edit of " + trial["edit"]["tensor"]
+                        e = trial["edit"]
+                        operation = (
+                            f"temporary trial on `{e['tensor']}` [{e['start']}:{e['start'] + e['count']}] "
+                            f"· {e['op']} {e['value']} · {test['changed_weights']} values changed and restored"
+                        )
                     differences = test["max_abs_logit_delta"]
                     rows.append(
                         f"- {operation} · maximum absolute next-token logit change "
@@ -516,6 +520,8 @@ def audit_report(session, state):
                     )
             if "assessment" in record:
                 rows.append("\nSurgeon assessment · " + record["assessment"]["evidence"] + "\n")
+                if reason := record["assessment"].get("stop_reason"):
+                    rows.append("Reason to stop · " + reason + "\n")
     replay_data = replayed(session, state)
     replay_cases = replay_data.get("cases", [])
     if replay_cases:

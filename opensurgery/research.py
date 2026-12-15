@@ -46,6 +46,8 @@ def explain(state, verdict, grades, rounds, cases):
     ]
     if verdict.get("components"):
         rows.append("Where · " + verdict["components"])
+    if plan.get("stop_reason"):
+        rows.append("Reason to stop · " + plan["stop_reason"])
     if cases:
         rows.append(response_counts(cases))
         example = next((c for c in cases if c["edited"] != c["original"]), cases[0])
@@ -199,12 +201,13 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         ),
         "<h2>3. Mechanistic evidence</h2><article>",
     ]
-    if replay:
-        r = rounds[replay["round"] - 1]
+    source = replay.get("round") or plan.get("investigation_round")
+    if source and 1 <= source <= len(rounds):
+        r = rounds[source - 1]
         proposal = r["proposal"]
         parts.extend(
             [
-                f"<small>Round {replay['round']} · Expected result</small><p>{text(proposal['expected'])}</p>",
+                f"<small>Round {source} · Expected result</small><p>{text(proposal['expected'])}</p>",
                 f"<small>Evidence against</small><p>{text(proposal['falsifier'])}</p>",
             ]
         )
@@ -215,7 +218,11 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
                     c = exp["ablate"]
                     label = f"Masked {c['projection']} · {c['kind']} {c['index']}"
                 else:
-                    label = "Temporary weight trial · " + exp["edit"]["tensor"]
+                    edit = exp["edit"]
+                    label = (
+                        f"Temporary trial · {edit['tensor']} [{edit['start']}:{edit['start'] + edit['count']}] "
+                        f"· {edit['op']} {edit['value']} · {test['changed_weights']} values changed and restored"
+                    )
                 delta = test["max_abs_logit_delta"]
                 changed = [
                     "changed" if a != b else "identical"
@@ -226,6 +233,8 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
                     f"Largest next-token score shift · target {delta[0]:.4g} ({changed[0]} reply) · "
                     f"control {delta[1]:.4g} ({changed[1]} reply)</p>"
                 )
+    if plan.get("stop_reason"):
+        parts.append(f"<small>Reason to stop</small><p>{text(plan['stop_reason'])}</p>")
     for key, label in (("components", "Where"), ("information_flow", "How it might work")):
         if verdict.get(key):
             parts.append(f"<small>{label}</small><p>{text(verdict[key])}</p>")

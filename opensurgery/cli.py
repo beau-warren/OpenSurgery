@@ -35,6 +35,7 @@ class Workbench:
         self.upload_percent = None
         self.rental_stack = None
         self.worker = None
+        self.staged = False
         self.quote = None
         self.original_staged = False
         self.prefs = read(HOME / "preferences.json", {})
@@ -84,11 +85,23 @@ class Workbench:
         try:
             with ExitStack() as stack:
                 self.rental_stack = stack
-                yield
+                try:
+                    yield
+                except InputCancelled:
+                    if not self.worker or self.ui.rental_ending:
+                        raise
+                    self.ui.say("Action cancelled. Your progress is saved.")
+                except ValueError as error:
+                    if not self.staged or self.ui.rental_ending:
+                        raise
+                    self.ui.say(f"Work paused · {error}")
+                if self.worker and state.get("gpu") == "Running":
+                    self.review_shutdown(state)
         finally:
             self.rental_stack = None
             self.ui.rental_active = False
             self.worker = None
+            self.staged = False
             self.original_staged = False
             if self.quote is not None:
                 self.quote = None
@@ -100,8 +113,72 @@ class Workbench:
                     self.ui.say("Progress saved locally. GPU shut down.")
 
     def budget_reached(self):
+        self.ui.rental_ending = True
         self.ui.paused.set()
         self.ui.say("GPU budget reached. Requesting shutdown and keeping the last verified checkpoint.")
+
+    def review_shutdown(self, state):
+        """Keep the same lease, clock, watchdog and session lock through the operator decision."""
+        confirm = True
+        while True:
+            if self.ui.paused.is_set():
+                if state["status"] in ("Planned", "Editing"):
+                    state["status"] = "Paused"
+                self.ui.paused.clear()
+                confirm = True
+            # A budget, idle or exit signal always wins over an operator pause.
+            if self.ui.rental_ending or self.ui.closing.is_set() is True:
+                self.ui.paused.set()
+                return
+            state["mode"] = "GPU decision"
+            save(self.session / "session.json", state)
+            try:
+                if confirm:
+                    self.ui.say(
+                        f"GPU still billing · {cloud.meter(state['lease'])}\n"
+                        "Yes releases this GPU. No keeps it available on the same budget. F3 changes the cap."
+                    )
+                    if self.pick("Terminate instance?", ["Yes", "No"]) == "Yes":
+                        return
+                    confirm = False
+                options = ["Show session history", "Terminate instance"]
+                if self.staged:
+                    options.insert(0, "Discuss findings with surgeon")
+                    if state["status"] in ("Planned", "Paused", "Comparing", "Editing"):
+                        options.insert(0, "Resume surgery")
+                    elif state["status"] in ("Needs evidence", "Edited"):
+                        options.insert(0, "Continue research")
+                    if state["status"] == "Edited":
+                        options.insert(0, "Read research summary")
+                        options.append("Evaluate on this GPU")
+                action = self.pick("GPU running · billing continues", options)
+                if action == "Terminate instance":
+                    confirm = True
+                elif action == "Show session history":
+                    self.history()
+                elif action == "Discuss findings with surgeon":
+                    self.discuss_findings(state)
+                elif action == "Read research summary":
+                    if not workflow.analysis(self.session, state):
+                        workflow.findings(self.session, state, self.engine(state))
+                    self.show_summary(state)
+                elif action == "Evaluate on this GPU":
+                    self.evaluate_staged(state)
+                elif action in ("Continue research", "Resume surgery"):
+                    if state["status"] == "Edited":
+                        if not workflow.analysis(self.session, state):
+                            workflow.findings(self.session, state, self.engine(state))
+                        self.request_more_evidence(state)
+                    self.ui.say(
+                        "Resuming on the same GPU. Research can use reversible in-memory weight trials."
+                    )
+                    self.continue_session(state, automatic=True)
+                    confirm = True
+            except InputCancelled:
+                confirm = True
+            except ValueError as error:
+                self.ui.say(f"Work paused · {error}")
+                confirm = True
 
     def additional_cost(self, state, minutes, transfer_bytes=0):
         if not self.quote or "hourly_usd" not in self.quote:
@@ -119,7 +196,7 @@ class Workbench:
                 return True
             self.ui.say("Estimate exceeds the remaining budget. Press F3 to change the total.")
             if (
-                self.pick("GPU budget", ["Pause session and shut down GPU", "Recheck budget"])
+                self.pick("GPU budget", ["Pause session", "Recheck budget"])
                 != "Recheck budget"
             ):
                 break
@@ -138,6 +215,7 @@ class Workbench:
         if not approved or self.ui.paused.is_set():
             return None
         client, self.quote, ssh = approved
+        self.ui.rental_ending = False
         instance = self.rental_stack.enter_context(
             cloud.rental(
                 self.session,
@@ -158,6 +236,7 @@ class Workbench:
         if self.ui.paused.is_set():
             return None
         self.worker.stage(hub.current_files(state))
+        self.staged = True
         return None if self.ui.paused.is_set() else self.worker
 
     def setup(self):
@@ -630,6 +709,12 @@ class Workbench:
         return run["questions"]
 
     def investigate(self, state, engine, baseline, *, automatic=False):
+        # Keep the loaded model across rounds, then release its VRAM before any
+        # approved checkpoint writes, replay or other work on this rental.
+        with ExitStack() as resources:
+            self.research_rounds(state, engine, baseline, automatic, resources)
+
+    def research_rounds(self, state, engine, baseline, automatic, resources):
         path = self.session / "investigations.json"
         rounds = read(path, [])
         files = hub.current_files(state)
@@ -638,8 +723,7 @@ class Workbench:
         held_out = [
             case["prompt"] for case in read(self.session / "evaluation.json", {}).get("cases", [])
         ]
-        pairs_left = investigation.MAX_PAIRS
-        rounds_left = investigation.AUTO_ROUNDS
+        measure = None
         while not self.ui.paused.is_set():
             matched = workflow.matching_rounds(rounds, state)
             context = dict(
@@ -650,11 +734,10 @@ class Workbench:
                 evaluation=workflow.grade_summary(self.session, state),
             )
             if automatic:
-                context["automatic_pair_limit"] = pairs_left
-                self.ui.say(
-                    f"Research round {investigation.AUTO_ROUNDS - rounds_left + 1} of "
-                    f"{investigation.AUTO_ROUNDS} · up to {pairs_left} more prompt pairs"
-                )
+                number = 1 + sum(r["status"] == "reviewed" for r in matched)
+                self.ui.say(f"Automatic research · round {number} on this checkpoint")
+                if lease := state.get("lease"):
+                    context["remaining_gpu_minutes"] = round(cloud.remaining_minutes(lease), 1)
             current = investigation.review(
                 self.session,
                 rounds,
@@ -663,10 +746,12 @@ class Workbench:
                 checkpoint=workflow.checkpoint_identity(state),
                 context=context,
                 catalog=catalog,
+                files=files,
                 held_out=held_out,
                 engine=engine,
                 ui=self.ui,
                 pick=self.pick,
+                automatic=automatic,
             )
             if not current or self.ui.paused.is_set():
                 return
@@ -682,8 +767,9 @@ class Workbench:
                 save(path, rounds)
                 state["mode"] = "Investigation"
                 save(self.session / "session.json", state)
-                with remote.investigation() as measure:
-                    investigation.collect(self.session, rounds, current, measure, self.ui)
+                if measure is None:
+                    measure = resources.enter_context(remote.investigation())
+                investigation.collect(self.session, rounds, current, measure, self.ui)
                 state["mode"] = "Surgeon review"
                 save(self.session / "session.json", state)
                 if investigation.remaining(current):
@@ -699,6 +785,7 @@ class Workbench:
                 state,
                 files=files,
                 baseline=(baseline or {}).get("questions"),
+                automatic_research=automatic,
                 discussion=workflow.surgeon_context(state),
                 investigations=investigation.evidence(workflow.matching_rounds(rounds, state)),
                 evaluation=workflow.grade_summary(self.session, state),
@@ -713,17 +800,14 @@ class Workbench:
             if proposal["edits"] or self.ui.paused.is_set():
                 return
             if automatic:
-                rounds_left -= 1
-                pairs_left -= len(current["proposal"]["pairs"])
-                if rounds_left <= 0 or pairs_left <= 0:
-                    self.ui.say(
-                        "Research limit reached without a supported edit. Checkpoint unchanged. "
-                        "Use /chat with surgeon to discuss the findings or /investigate to review a new test."
-                    )
+                if proposal.get("stop_reason"):
+                    self.ui.say("Surgeon recommends stopping · " + proposal["stop_reason"])
                     return
+                if proposal.get("next_test"):
+                    self.ui.say("Next experiment · " + proposal["next_test"])
                 continue
             while not self.ui.paused.is_set():
-                stop = "Pause session and shut down GPU" if self.worker else "Finish for now"
+                stop = "Pause session" if self.worker else "Finish for now"
                 decision = self.pick(
                     "More evidence needed",
                     [stop, "Plan another round", "Discuss findings with surgeon"],
@@ -748,14 +832,15 @@ class Workbench:
                 return
             automatic = not investigation_only
             token = credentials()["HF_TOKEN"]
+            before = len(state["steps"])
+            completed = False
             with self.rental_scope(state):
                 if automatic and (not state.get("plan") or state["status"] == "Needs evidence"):
                     self.ui.say(
-                        f"Automatic research · up to {investigation.AUTO_ROUNDS} rounds and "
-                        f"{investigation.MAX_PAIRS} matched pairs for your goal.\n"
-                        "Launch covers the interview, inspection and temporary activation masks. "
-                        "The quote estimates the first stage. Later stages use the same rental budget. "
-                        "Weight changes require a separate decision. Use /pause to stop."
+                        "Automatic research · the surgeon can interview, inspect weights, mask activations "
+                        "and test reversible weight changes in GPU memory across multiple rounds.\n"
+                        "The quote estimates the first stage. The live GPU budget covers the entire rental. "
+                        "F3 changes the total. Use /pause to stop. Saving edits requires separate approval."
                     )
                 if not state.get("plan"):
                     workflow.prepare_inputs(self.session, state, token, self.choose_planning_split)
@@ -763,28 +848,33 @@ class Workbench:
                     save(self.session / "session.json", state)
                 else:
                     hub.restore(state, token)
-                runs = read(self.session / "baselines.json", [])
-                baseline = workflow.matching_baseline(runs, state, state["goal"])
-                if (
-                    automatic
-                    and not state.get("dataset")
-                    and not state.get("plan")
-                    and (not baseline or any("patient_answer" not in q for q in baseline["questions"]))
-                ):
-                    self.patient_baseline(state, self.engine(state), state["goal"], automatic=True)
-                    baseline = workflow.matching_baseline(
-                        read(self.session / "baselines.json", []), state, state["goal"]
+                completed = self.continue_session(state, automatic=automatic)
+            if (
+                (completed or (automatic and len(state["steps"]) > before))
+                and state["status"] == "Edited"
+                and not self.ui.paused.is_set()
+            ):
+                if not workflow.analysis(self.session, state):
+                    self.ui.say(
+                        "All approved edits saved and verified. The surgeon is writing the research summary."
                     )
-                completed = self.consult(state, baseline, automatic=automatic)
-            # The operator should never pay GPU rent while reading the final report.
-            if completed and not self.ui.paused.is_set():
-                self.ui.say(
-                    "All approved edits saved and verified. The surgeon is writing the research summary."
-                )
-                workflow.findings(self.session, state, self.engine(state))
+                    workflow.findings(self.session, state, self.engine(state))
                 self.show_summary(state)
                 if not self.ui.paused.is_set():
                     self.offer_upload(state)
+
+    def continue_session(self, state, *, automatic):
+        path = self.session / "baselines.json"
+        baseline = workflow.matching_baseline(read(path, []), state, state["goal"])
+        if (
+            automatic
+            and not state.get("dataset")
+            and not state.get("plan")
+            and (not baseline or any("patient_answer" not in q for q in baseline["questions"]))
+        ):
+            self.patient_baseline(state, self.engine(state), state["goal"], automatic=True)
+            baseline = workflow.matching_baseline(read(path, []), state, state["goal"])
+        return self.consult(state, baseline, automatic=automatic)
 
     def discuss_findings(self, state):
         message = self.ui.ask("Ask the surgeon about the findings · Enter to return")
@@ -877,7 +967,7 @@ class Workbench:
                 if not self.additional_cost(state, minutes, transfer):
                     self.ui.paused.set()
                     return
-            stop = "Pause session and shut down GPU" if running else "Review later"
+            stop = "Pause session" if running else "Review later"
             approve = "Proceed with weight adjustments" if running else "Approve weight edits"
             decision = self.pick(
                 "Checkpoint changes",
@@ -1169,14 +1259,14 @@ class Workbench:
                 f"Capabilities · {findings['capabilities']}\nSafety · {findings['safety']}"
             )
             choices = [
-                "Save and shut down GPU",
+                "Finish review",
                 "Discuss findings with surgeon",
                 "Evaluate on this GPU",
                 "Continue investigation",
                 "Request weight adjustments",
             ]
             decision = self.pick("Checkpoint review", choices)
-            if decision == "Save and shut down GPU":
+            if decision == "Finish review":
                 return False
             if decision == "Discuss findings with surgeon":
                 self.discuss_findings(state)

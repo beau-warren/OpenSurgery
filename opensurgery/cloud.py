@@ -45,13 +45,18 @@ def rental_cost(lease):
     return elapsed, elapsed * lease["hourly_usd"] / 3600
 
 
+def remaining_minutes(lease):
+    remaining = lease["budget_usd"] - rental_cost(lease)[1]
+    return max(0.0, remaining / lease["hourly_usd"] * 60)
+
+
 def meter(lease):
     elapsed, cost = rental_cost(lease)
     hours, remainder = divmod(int(elapsed), 3600)
     minutes, seconds = divmod(remainder, 60)
     return (
         f"${lease['hourly_usd']:.2f}/h · {hours:02d}:{minutes:02d}:{seconds:02d} · "
-        f"est. ${cost:.3f} / ${lease['budget_usd']:.2f}"
+        f"est. ${cost:.3f} / ${lease['budget_usd']:.2f} · ~{remaining_minutes(lease):.0f} min left"
     )
 
 

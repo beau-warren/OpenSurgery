@@ -147,6 +147,7 @@ class Terminal:
         self.prompt_choices = ((), "", False)
         self.paused = threading.Event()
         self.rental_active = False
+        self.rental_ending = False
         self.last_activity = 0
         self.idle_warned = False
         self.closing = threading.Event()
@@ -342,6 +343,7 @@ class Terminal:
         while not self.paused.is_set():
             idle = time.monotonic() - self.last_activity
             if idle >= IDLE_SHUTDOWN:
+                self.rental_ending = True
                 self.paused.set()
                 self.say("One hour idle. Saving progress and shutting down the GPU.")
                 break
@@ -566,6 +568,7 @@ class Terminal:
 
     def shutdown(self):
         self.closing.set()
+        self.rental_ending = True
         self.paused.set()
         self.answers.put(None)
         self.commands.put("/quit")
