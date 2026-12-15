@@ -3,13 +3,16 @@ import os
 import shutil
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 from .storage import HOME, safe_name
 
 os.environ.setdefault("HF_HOME", str(HOME / "hub"))
+# The full-screen terminal owns progress rendering, including Xet transfers.
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
-from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download, try_to_load_from_cache
 from huggingface_hub.errors import RepositoryNotFoundError
 from huggingface_hub.utils import validate_repo_id
 
@@ -41,10 +44,33 @@ def repo_id(value, kind="model"):
     return name
 
 
-def snapshot(repo, token, revision=None):
+@dataclass(frozen=True)
+class Download:
+    """The UI samples only the current file on each repaint, without a second transfer."""
+
+    completed: int
+    total: int
+    size: int
+    partial: Path | None
+
+    def percent(self):
+        if not self.total:
+            return None
+        received = 0
+        if self.partial is not None:
+            try:
+                stat = self.partial.stat()
+                received = min(self.size, stat.st_size, stat.st_blocks * 512)
+            except OSError:
+                # Cache hits and a completed file's atomic rename leave no partial file.
+                pass
+        return min(99, (self.completed + received) * 100 // self.total)
+
+
+def snapshot(repo, token, revision=None, *, on_download=None):
     api = HfApi(token=token or False)
     info = api.model_info(repo, revision=revision, files_metadata=True)
-    listed = {f.rfilename: f.size for f in info.siblings}
+    listed = {f.rfilename: f for f in info.siblings}
 
     def download(name):
         return Path(
@@ -54,8 +80,12 @@ def snapshot(repo, token, revision=None):
         )
 
     names = ASSETS.intersection(listed)
+    files = {}
     if "model.safetensors.index.json" in names:
-        index = json.loads(download("model.safetensors.index.json").read_text())
+        index_path = download("model.safetensors.index.json")
+        files["model.safetensors.index.json"] = str(index_path)
+        names.remove("model.safetensors.index.json")
+        index = json.loads(index_path.read_text())
         shards = set(index["weight_map"].values())
     else:
         shards = {"model.safetensors"}
@@ -68,16 +98,32 @@ def snapshot(repo, token, revision=None):
     names |= shards
     home_cache = HOME / "cache"
     home_cache.mkdir(parents=True, exist_ok=True)
-    from huggingface_hub import try_to_load_from_cache
-
-    needed = sum(
-        listed[n] or 0
+    missing = {
+        n
         for n in names
         if not isinstance(try_to_load_from_cache(repo, n, revision=info.sha, cache_dir=home_cache), str)
-    )
+    }
+    needed = sum(listed[n].size or 0 for n in missing)
     if needed > shutil.disk_usage(HOME).free:
         raise ValueError("Insufficient disk space for the pinned patient snapshot")
-    files = {name: str(download(name)) for name in sorted(names)}
+    completed = 0
+    total = needed if all(listed[n].size is not None for n in missing) else 0
+    # A Hub cache blob is named by its LFS digest or Git object ID. If no partial
+    # file is available, progress still advances when each file finishes.
+    blobs = home_cache / ("models--" + repo.replace("/", "--")) / "blobs"
+    try:
+        for name in sorted(names):
+            item = listed[name]
+            if on_download and name in missing:
+                oid = getattr(getattr(item, "lfs", None), "sha256", None) or getattr(item, "blob_id", None)
+                partial = blobs / (oid + ".incomplete") if safe_name(oid) else None
+                on_download(Download(completed, total, item.size or 0, partial))
+            files[name] = str(download(name))
+            if name in missing:
+                completed += item.size or 0
+    finally:
+        if on_download and missing:
+            on_download(None)
     return info.sha, files
 
 
@@ -163,18 +209,18 @@ def publish(state, token, session_id):
     ).oid
 
 
-def restore(state, token):
+def restore(state, token, *, on_download=None):
     needed = list(current_files(state).values()) + [Path(p) for p in state["files"].values()]
     missing = [p for p in needed if not p.is_file()]
     if not missing:
         return
-    _, originals = snapshot(state["patient"], token, state["revision"])
+    _, originals = snapshot(state["patient"], token, state["revision"], on_download=on_download)
     state["files"] = originals
     if all(p.is_file() for p in current_files(state).values()):
         return
     if not state.get("published_revision"):
         raise ValueError("A local edited shard is missing and no published checkpoint is recorded")
-    _, checkpoint = snapshot(state["output"], token, state["published_revision"])
+    _, checkpoint = snapshot(state["output"], token, state["published_revision"], on_download=on_download)
     from .weights import file_hash
 
     latest = {step["shard"]: step for step in state["steps"]}

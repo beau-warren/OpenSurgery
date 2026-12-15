@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cloud, hub, investigation, research, surgeon, updates, weights, workflow
+from . import cleanup, cloud, hub, investigation, research, surgeon, updates, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -32,6 +32,7 @@ class Workbench:
     def __init__(self, ui):
         self.ui = ui
         self.session = None
+        self.download = None
         self.upload_percent = None
         self.rental_stack = None
         self.worker = None
@@ -54,21 +55,36 @@ class Workbench:
             yield self.state()
 
     def status(self):
-        state = self.state() if self.session else {}
+        session = self.session
+        state = read(session / "session.json", {}) if session else {}
         selected = state.get("surgeon") or self.prefs.get("surgeon") or {}
         gpu = state.get("gpu", "Off")
+        status = state.get("status", "Ready")
+        mode = state.get("mode", "Surgery")
+        download = self.download
+        if download is not None:
+            status = "Downloading model weights for inspection"
+            mode = "Local download"
         if gpu == "Model Download" and self.upload_percent is not None:
             gpu = "Running"
         lease = state.get("lease") or {}
         meter = "\n " + cloud.meter(lease) if "started_at" in lease else ""
         model = f"{selected['model']} · {surgeon.mode_label(selected)}" if selected else "—"
         return [
-            ("", f" {state.get('name', 'OpenSurgery')}   ·   {state.get('status', 'Ready')}\n"),
-            *patient_line(state.get("patient", "—"), model, self.upload_percent),
+            ("", f" {state.get('name', 'OpenSurgery')}   ·   {status}\n"),
+            *patient_line(
+                state.get("patient", "—"), model,
+                download.percent() if download is not None else self.upload_percent,
+                downloading=download is not None,
+            ),
             ("", "\n GPU  "),
             GPU_DOTS.get(gpu, ("", "")),
-            ("", f"{gpu}    Mode  {state.get('mode', 'Surgery')}{meter}"),
+            ("", f"{gpu}    Mode  {mode}{meter}"),
         ]
+
+    def update_download(self, progress):
+        self.download = progress
+        self.ui.app.invalidate()
 
     def update_upload(self, percent):
         self.upload_percent = percent
@@ -611,7 +627,7 @@ class Workbench:
         self.ui.say(f"Session {name} saved locally. Use /run surgery to continue if preparation stops.")
         self.run_surgery()
 
-    def pick_session(self):
+    def pick_session(self, label="Select session"):
         sessions = sorted(
             (HOME / "sessions").glob("*/session.json"), key=lambda p: p.stat().st_mtime, reverse=True
         )
@@ -622,7 +638,48 @@ class Workbench:
             for p in sessions
             for s in [read(p)]
         }
-        return options[self.pick("Select session", list(options))]
+        return options[self.pick(label, list(options))]
+
+    def delete_session(self):
+        session = self.pick_session("Choose a session to delete")
+        with cleanup.locked_session(session) as state:
+            models, kept = cleanup.model_caches(session, state)
+            name = f"{state['name']} · {session.name[:8]}"
+            size = cleanup.disk_size(session)
+            self.ui.say(
+                f"{name} · {state['patient']}\n"
+                f"Local session · {cleanup.size_label(size)} including history, reports and "
+                f"{len(state.get('steps', []))} checkpoint edits. Hugging Face repositories stay unchanged."
+            )
+            for message in kept:
+                self.ui.say(message)
+            include_models = "Delete session and unshared model cache"
+            options = ["Cancel", "Delete session only"]
+            if models:
+                for model in models:
+                    self.ui.say(
+                        f"Optional local cache · {model.repo} · all revisions · {cleanup.size_label(model.size)}"
+                    )
+                options.append(include_models)
+            action = self.pick("Delete local data", options)
+            if action == "Cancel":
+                return
+            selected = models if action == include_models else ()
+            total = size + sum(m.size for m in selected)
+            cache_note = ", ".join(m.repo for m in selected) or "None"
+            self.ui.say(
+                f"Permanent deletion · {name} · about {cleanup.size_label(total)}\n"
+                f"Model caches to remove (all revisions) · {cache_note}. This cannot be undone.",
+                style="class:pause",
+            )
+            if self.pick("Confirm deletion", ["Cancel", "Permanently delete"]) != "Permanently delete":
+                return
+            try:
+                cleanup.remove(session, selected)
+            finally:
+                if self.session == session and not (session / "session.json").exists():
+                    self.session = None
+            self.ui.say(f"Deleted {name} locally. Model caches removed · {cache_note}")
 
     def select_session(self):
         self.session = self.pick_session()
@@ -663,6 +720,7 @@ class Workbench:
             )
 
     def approve_rental(self, state, mode, minutes):
+        self.ui.say("Checking available GPUs. Choose a quote, then confirm the launch separately.")
         keys = credentials()
         client = cloud.Lambda(keys["LAMBDA_API_KEY"])
         edits = []
@@ -941,11 +999,18 @@ class Workbench:
                         "F3 changes the total. Use /pause to stop. Saving edits requires separate approval."
                     )
                 if not state.get("plan"):
-                    workflow.prepare_inputs(self.session, state, token, self.choose_planning_split)
+                    self.ui.say(
+                        "Checking local model files and downloading any missing weights for inspection. "
+                        "You'll choose a GPU after planning. No rental is active."
+                    )
+                    workflow.prepare_inputs(
+                        self.session, state, token, self.choose_planning_split,
+                        on_download=self.update_download,
+                    )
                     state["status"] = "Needs evidence"
                     save(self.session / "session.json", state)
                 else:
-                    hub.restore(state, token)
+                    hub.restore(state, token, on_download=self.update_download)
                 completed = self.continue_session(state, automatic=automatic)
             if (
                 (completed or (automatic and len(state["steps"]) > before))
@@ -1211,6 +1276,7 @@ class Workbench:
             choose_split=self.choose_planning_split,
             revised_goal=direction,
             baseline=self.patient_baseline,
+            on_download=self.update_download,
         )
         self.ui.say(f"Revised goal · {direction}\nProposed remaining edits · {len(proposal['edits'])}")
         self.ui.say(json.dumps(proposal, indent=2))
@@ -1281,7 +1347,7 @@ class Workbench:
         token = credentials()["HF_TOKEN"]
         if not token:
             raise ValueError("Configure a Hugging Face write token, then use /publish checkpoint.")
-        hub.restore(state, token)
+        hub.restore(state, token, on_download=self.update_download)
         workflow.upload(self.session, state, token)
         workflow.audit_report(self.session, state)
         self.ui.say("Published revision " + state["published_revision"])
@@ -1293,7 +1359,7 @@ class Workbench:
             if state.get("lease"):
                 raise ValueError("Recover the existing rental first")
             keys = credentials()
-            hub.restore(state, keys["HF_TOKEN"])
+            hub.restore(state, keys["HF_TOKEN"], on_download=self.update_download)
             if chat:
                 remote = self.staged_worker(state, "evaluation", 15)
                 if remote is None:
@@ -1387,6 +1453,7 @@ class Workbench:
                     self.engine(state),
                     credentials()["HF_TOKEN"],
                     revised_goal=state["goal"],
+                    on_download=self.update_download,
                 )
                 state.setdefault("plan_revisions", []).append(
                     dict(goal=state["goal"], plan=state["plan"], after_steps=len(state["steps"]))
@@ -1424,6 +1491,8 @@ class Workbench:
             self.start()
         elif cmd.startswith("/resume"):
             self.resume()
+        elif cmd == "/delete session":
+            self.delete_session()
         elif cmd == "/run surgery":
             self.run_surgery()
         elif cmd in {"/investigate", "/surgeon/investigate"}:

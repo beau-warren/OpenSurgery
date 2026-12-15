@@ -60,6 +60,7 @@ MENU = [
     "/desktop shortcut",
     "/investigate",
     "/history",
+    "/delete session",
     "/budget",
     "/open research paper",
     "/updates",
@@ -69,17 +70,18 @@ MENU = [
 ]
 
 
-def patient_line(patient, surgeon, percent):
+def patient_line(patient, surgeon, percent, *, downloading=False):
     if percent is None:
         return [("", f" Patient  {patient}    Surgeon  {surgeon}")]
 
     columns = get_app().output.get_size().columns
     filled = percent * 8 // 100
-    bar = f"UPLOADING {percent}% [{'|' * filled:<8}]"
+    direction = "DOWNLOADING" if downloading else "UPLOADING"
+    bar = f"{direction} {percent}% [{'|' * filled:<8}]"
     patient_text = f" Patient  {patient}"
     surgeon_text = f"Surgeon  {surgeon}"
     # Reserve room for 100% so the surgeon label stays put as the upload advances.
-    bar_width = len("UPLOADING 100% [||||||||]")
+    bar_width = len(direction) + len(" 100% [||||||||]")
     used = get_cwidth(patient_text) + 2 + bar_width
     before_bar = "  " if used <= columns else "\n "
     before_surgeon = "    " if used + 4 + get_cwidth(surgeon_text) <= columns else "\n "

@@ -60,6 +60,8 @@ The header shows the selected mode. To change an existing session before resumin
 
    If a field is invalid, correct it at the same prompt. Your earlier answers are kept. After the session is saved, use `/run surgery` to retry interrupted preparation.
 
+   OpenSurgery first downloads missing model files to the local cache for inspection. The header shows **Downloading model weights for inspection** and, when sizes are available, progress across the missing files. The GPU stays off during preparation. The GPU picker appears when the first experiment or interview is ready. **Uploading** means the local files are being transferred to the GPU you approved.
+
 4. Choose a quote and confirm the red launch prompt when ready to incur GPU charges. The quote estimates the first stage. With an integrated surgeon, `/run surgery` interviews the patient as needed, inspects tensor values, masks activations and tries reversible weight changes. If a hypothesis fails, the surgeon explores another approach to your goal. Research continues until you pause, the surgeon has specific edits for you to review, or work cannot continue within the available budget and resources. There is no fixed total number of rounds or prompt pairs. Use `/pause & save checkpoint` to pause. Manual handoff providers still require you to relay their replies.
 5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. Use `/investigate` for individual experiment review.
 6. After the approved edits, the workbench repeats the supporting round's prompts on the new checkpoint. At **Terminate instance?**, choose **Yes** to release the GPU or **No** to keep working on the same rental. The workbench saves the paper and technical audit locally. At the publication prompt, type `OPEN` to view the paper, press Enter to keep the model local, or type `UPLOAD` to publish to the displayed private Hugging Face repository. You can also use `/publish checkpoint` later.
@@ -67,6 +69,12 @@ The header shows the selected mode. To change an existing session before resumin
 The research worker loads the checkpoint read-only. Each round can compare up to 12 target/control pairs and test up to three independent weight changes of up to 4,096 values each. The worker restores the original values in memory after every test. Only your approval of the edit plan allows changes to a saved checkpoint.
 
 Automatic research asks the surgeon to correct an invalid reply or replace a duplicate experiment up to three times. It reuses saved measurements. Each correction is a new surgeon request and the GPU keeps billing while rented. If corrections fail, the workbench shows the reason in **bold red**. At **Terminate instance?**, choose **No** → **Continue research** to retry on the same GPU, or **Yes** to shut it down. You can retry a saved assessment later with `/run surgery` without repeating the measurements.
+
+## Delete a local session
+
+Use `/delete session` to select a saved session without starting it. Review the estimated size and choose **Delete session only** to keep downloaded weights for later runs. **Delete session and unshared model cache** also removes all locally cached revisions of the listed models. OpenSurgery keeps models referenced by other sessions. Finish any active rental before deleting its session.
+
+The final confirmation permanently removes the session's local history, reports and checkpoints, including unpublished edits. Choose **Cancel** or press Esc to keep them. Deleting local data leaves Hugging Face repositories and account settings unchanged.
 
 ## Read the research paper
 

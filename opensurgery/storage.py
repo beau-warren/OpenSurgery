@@ -48,7 +48,10 @@ def save(path, data):
 
 
 def read(path, default=None):
-    return json.loads(path.read_text()) if path.exists() else default
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
 
 
 def credentials():
@@ -82,6 +85,16 @@ def set_key(key, value):
         write_file(path, ("\n".join(lines) + "\n").encode())
 
 
+@contextlib.contextmanager
+def session_registry():
+    """Keep session creation out of the final shared-cache check and removal."""
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (HOME / "sessions.lock").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+@session_registry()
 def new_session(name, patient, output, surgeon, dataset, goal, *, gpu_budget_usd=None):
     if not name.strip() or not goal.strip():
         raise ValueError("A session name and surgery goal are required")

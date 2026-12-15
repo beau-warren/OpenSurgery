@@ -10,13 +10,13 @@ from .storage import read, save, write_file
 from .surgeon import mode_label
 
 
-def prepare_inputs(session, state, token, choose_split=None):
+def prepare_inputs(session, state, token, choose_split=None, *, on_download=None):
     if "files" not in state:
-        revision, files = hub.snapshot(state["patient"], token)
+        revision, files = hub.snapshot(state["patient"], token, on_download=on_download)
         state.update(revision=revision, files=files)
         save(session / "session.json", state)
     else:
-        hub.restore(state, token)
+        hub.restore(state, token, on_download=on_download)
     if state["dataset"] and "training" not in state:
         sample = hub.training_sample(state["dataset"], token, choose_split)
         state.update(dataset=sample["dataset"], training=sample)
@@ -27,8 +27,10 @@ def prepare_inputs(session, state, token, choose_split=None):
     return files, catalog
 
 
-def propose(session, state, surgeon, token, *, choose_split=None, revised_goal=None, baseline=None):
-    files, catalog = prepare_inputs(session, state, token, choose_split)
+def propose(
+    session, state, surgeon, token, *, choose_split=None, revised_goal=None, baseline=None, on_download=None
+):
+    files, catalog = prepare_inputs(session, state, token, choose_split, on_download=on_download)
     planning = dict(state, files=files)
     if revised_goal is not None:
         planning.update(goal=revised_goal, discussion=surgeon_context(state))
