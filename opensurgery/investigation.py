@@ -1,13 +1,16 @@
 """Automatic and operator-reviewed diagnostic rounds on a fixed checkpoint."""
 
+import json
 from pathlib import Path
 
 from . import weights
 from .storage import save
+from .terminal import InputCancelled
 
 MAX_PAIRS = 12
 MAX_TRIALS = 3
 MAX_SLICE = 4096
+MAX_CORRECTIONS = 3
 MINUTES_PER_COMPARISON = 2
 
 
@@ -84,7 +87,38 @@ def validate(proposal, catalog, held_out=(), known=()):
     return plan
 
 
-def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, final_field):
+def checked_reply(engine, instruction, data, check, *, ui, stage):
+    """Retry only the surgeon's reply. Never repeat patient work or catch provider failures."""
+    prompt = instruction
+    for attempt in range(MAX_CORRECTIONS + 1):
+        if ui is not None and ui.paused.is_set():
+            raise InputCancelled("Research paused")
+        try:
+            reply = engine.ask(prompt, data)
+        except json.JSONDecodeError:
+            reason = "The reply must be one valid JSON object with no surrounding text."
+        else:
+            try:
+                json.dumps(reply, allow_nan=False)
+                return check(reply)
+            except ValueError as error:
+                reason = str(error)
+        if ui is None:
+            raise ValueError(reason)
+        if ui.paused.is_set():
+            raise InputCancelled("Research paused")
+        if attempt == MAX_CORRECTIONS:
+            detail = " The measurements are saved." if stage == "assessment" else ""
+            raise ValueError(f"The surgeon's {stage} is still invalid after {attempt} retries. {reason}{detail}")
+        ui.say(f"Correcting {stage} · retry {attempt + 1}/{MAX_CORRECTIONS} · {reason}")
+        prompt = (
+            f"{instruction}\nYour previous reply failed validation. {reason} "
+            "Return a complete corrected object using the supplied observations. "
+            "Do not invent evidence or edits."
+        )
+
+
+def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, final_field, check, ui):
     """Answer numerical queries locally. Only inventory names can select files."""
     instruction += (
         ' Before deciding, you may request {"search":"literal substring"} or '
@@ -93,24 +127,29 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
         "Offsets count flattened row-major elements from zero."
     )
     data["observations"] = []
-    for turn in range(5):
-        response = engine.ask(instruction, data)
-        if not isinstance(response, dict) or final_field in response:
-            return response
+
+    def check_turn(response):
+        if (
+            not isinstance(response, dict)
+            or final_field in response
+            or ("search" not in response and "inspect" not in response)
+        ):
+            return check(response)
         if turn == 4:
-            raise ValueError("Surgeon reached the inspection limit without a decision")
+            raise ValueError("Use the observations already supplied and return the final proposal now.")
         if isinstance(response.get("search"), str):
             query = response["search"]
             matches = [n for n in sorted(catalog) if query.casefold() in n.casefold()]
             found = {n: catalog[n] for n in matches[:120]}
             selected.update(found)
             data["observations"].append({"search": query, "matches": len(matches), "tensors": found})
-            continue
+            return None
         queries = response.get("inspect")
         if isinstance(queries, dict):
             queries = [queries]
         if not isinstance(queries, list) or not 1 <= len(queries) <= 16:
             raise ValueError("Inspect between 1 and 16 tensor slices per request")
+        samples = []
         for query in queries:
             name = query.get("tensor") if isinstance(query, dict) else None
             if not isinstance(name, str) or name not in catalog:
@@ -118,11 +157,22 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             values = weights.sample_slice(
                 Path(files[catalog[name]["file"]]), name, query.get("start"), query.get("count")
             )
+            samples.append({"query": query, "values": values})
+        for sample in samples:
+            name = sample["query"]["tensor"]
             selected[name] = catalog[name]
-            data["observations"].append({"query": query, "values": values})
+        data["observations"].extend(samples)
+
+    for turn in range(5):
+        result = checked_reply(
+            engine, instruction, data, check_turn, ui=ui,
+            stage="assessment" if final_field == "edits" else "experiment design",
+        )
+        if result is not None:
+            return result
 
 
-def design(engine, context, catalog, held_out, files):
+def design(engine, context, catalog, held_out, files, *, ui=None):
     names = sorted(catalog)
     stride = max(1, (len(names) + 79) // 80)
     selected = {name: catalog[name] for name in names[::stride]}
@@ -140,7 +190,9 @@ def design(engine, context, catalog, held_out, files):
         "Without screening, top_k ranks by RMS only. For replication choose up to 2 targets from "
         "investigations.known_targets (projection, kind, index) to test on every pair even if they "
         "fall outside the shortlist. Prefer top_k 0 for focused retests. Avoid repeating inconclusive "
-        "rounds. For observation alone use intervene false, screen false, top_k 0, targets []. "
+        "rounds. If a previous approach was exhausted, use a different hypothesis or control "
+        "that can distinguish competing explanations. For observation alone use intervene false, "
+        "screen false, top_k 0, targets []. "
         "You may test exact weight changes independently of activation tests. Each trial changes "
         "one contiguous tensor slice in memory, measures both replies, then restores the original. "
         "When a weight trial is the missing evidence, design it now using the measured candidates, "
@@ -157,11 +209,10 @@ def design(engine, context, catalog, held_out, files):
         '"value":0.1, "reason":"..."}]}.'
     )
     data = {**context, "inventory_sample": selected}
-    proposal = ask_with_inspection(
-        engine, instruction, data, catalog, selected, files, final_field="pairs"
-    )
-    plan = validate(
-        proposal, catalog, held_out, (context.get("investigations") or {}).get("known_targets", [])
+    known = (context.get("investigations") or {}).get("known_targets", [])
+    plan = ask_with_inspection(
+        engine, instruction, data, catalog, selected, files, final_field="pairs",
+        check=lambda reply: validate(reply, catalog, held_out, known), ui=ui,
     )
     return plan, data["observations"]
 
@@ -289,7 +340,7 @@ def review(
     if pending and not remaining(previous):
         return previous
     current = previous if pending and previous["surgeon"] == state["surgeon"] else None
-    retried = False
+    duplicates = 0
     while not ui.paused.is_set():
         if current is None:
             ui.say("The surgeon is designing a follow-up investigation…")
@@ -299,8 +350,11 @@ def review(
                     "discussion": previous["discussion"][-6:],
                     "status": previous["status"],
                     "next_test": previous.get("assessment", {}).get("next_test"),
+                    "exhausted_approach": previous.get("assessment", {}).get("stop_reason"),
                 }
-            proposal, observations = design(engine, context, catalog, held_out, files)
+            proposal, observations = design(
+                engine, context, catalog, held_out, files, ui=ui if automatic else None
+            )
             if previous and previous["status"] in ("proposed", "accepted"):
                 previous["status"] = "superseded"
             current = {
@@ -346,15 +400,21 @@ def review(
             ):
                 current["status"] = "duplicate"
                 save(path, rounds)
-                if not retried:
-                    ui.say("These measurements already exist. Asking the surgeon for a different test.")
-                    context["feedback"] = "This experiment already ran. Change the actual measurements."
-                    previous, current, retried = current, None, True
-                    continue
+                if duplicates == MAX_CORRECTIONS:
+                    raise ValueError(
+                        "The surgeon keeps proposing completed tests. Discuss a different approach "
+                        "with the surgeon before retrying. No duplicate measurements were run."
+                    )
+                duplicates += 1
                 ui.say(
-                    "No new experiment proposed. Pausing to avoid paying for duplicate measurements."
+                    f"Skipping a completed test · requesting a different one ({duplicates}/{MAX_CORRECTIONS})"
                 )
-                return None
+                context["feedback"] = (
+                    "This experiment already ran. Choose a new target, weight trial or matched "
+                    "prompt pair. Changing only the rationale, rubric or ordering repeats the test."
+                )
+                previous, current = current, None
+                continue
             current.update(status="accepted", automatic=True)
             save(path, rounds)
             return current

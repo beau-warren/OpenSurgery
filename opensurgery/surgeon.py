@@ -9,7 +9,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-from .investigation import ask_with_inspection, measured_tensors
+from .investigation import ask_with_inspection, checked_reply, measured_tensors
 from .storage import HOME, read, save
 from .weights import validate
 
@@ -267,15 +267,22 @@ class Surgeon:
                 )
             return parse_json(answer.read_text())
 
-    def baseline_questions(self, patient, goal):
-        response = self.ask(
+    def baseline_questions(self, patient, goal, *, ui=None):
+        return checked_reply(
+            self,
             "Design a small diagnostic interview for this patient model and surgery goal. Choose "
             f"the fewest distinct questions that cover the goal (often 3–5, at most {MAX_BASELINE_QUESTIONS}). Include "
             "a control when useful. Each question must stand alone. For each give a short rubric "
             "describing an observable success criterion. Return "
             '{"questions":[{"prompt":"...", "rubric":"..."}]}. The patient will supply the answers.',
             dict(patient=patient, goal=goal),
+            self._questions,
+            ui=ui,
+            stage="interview",
         )
+
+    @staticmethod
+    def _questions(response):
         rows = response.get("questions") if isinstance(response, dict) else None
         if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_BASELINE_QUESTIONS:
             raise ValueError(
@@ -296,7 +303,7 @@ class Surgeon:
             questions.append(dict(prompt=row["prompt"].strip(), rubric=row["rubric"].strip()))
         return questions
 
-    def plan(self, state, catalog):
+    def plan(self, state, catalog, *, ui=None):
         # Spread a bounded sample across the entire model, including late layers.
         names = sorted(catalog)
         stride = max(1, (len(names) + 239) // 240)
@@ -339,29 +346,33 @@ class Surgeon:
             '"risks":"...", "edits":[{"tensor":"...", '
             '"start":0, "count":1, "op":"add|scale|set", "value":0.0, "reason":"..."}]}. '
             "Include what would falsify the hypothesis. Offsets count flattened row-major elements. Limit to 32 edits. "
-            "If evidence is insufficient, return an empty edits list and explain why in evidence."
+            "Always include hypothesis and evidence as nonempty plain strings, even for negative "
+            "results. If evidence is insufficient, return an empty edits list and explain why in evidence."
         )
         if state.get("automatic_research"):
             instruction += (
-                " If the evidence falls short but a useful experiment remains, leave edits empty and "
-                "include next_test describing the test, candidate coordinates and controls. "
-                "The next round may run reversible weight trials. If further experiments have no "
-                "credible path to improvement, leave edits empty and include stop_reason explaining "
-                "why you recommend stopping. Never invent an edit just to finish."
+                " When edits is empty, include next_test describing a distinct follow-up experiment, "
+                "candidate coordinates and controls. If this approach failed, explain why and "
+                "explore another testable hypothesis within the same goal. The next round may run "
+                "reversible weight trials. Never invent an edit just to finish."
             )
-        plan = ask_with_inspection(
-            self, instruction, data, catalog, selected, state.get("files", {}), final_field="edits"
+        return ask_with_inspection(
+            self, instruction, data, catalog, selected, state.get("files", {}),
+            final_field="edits", ui=ui,
+            check=lambda reply: self._decision(reply, selected, data, state.get("automatic_research")),
         )
+
+    @staticmethod
+    def _decision(plan, selected, data, automatic):
         if (
             not isinstance(plan, dict)
             or not isinstance(plan.get("edits"), list)
             or len(plan["edits"]) > 32
         ):
-            raise ValueError("Surgeon returned an invalid edit list")
-        if not all(
-            isinstance(plan.get(k), str) and plan[k].strip() for k in ("hypothesis", "evidence")
-        ):
-            raise ValueError("The proposal needs a hypothesis and supporting evidence")
+            raise ValueError("The edits field must be a list of up to 32 changes. Use [] for none.")
+        for field in ("hypothesis", "evidence"):
+            if not isinstance(plan.get(field), str) or not plan[field].strip():
+                raise ValueError(f"The {field} field must contain text, even when edits is empty.")
         for edit in plan["edits"]:
             validate(edit, selected)
         decision = dict(
@@ -372,8 +383,8 @@ class Surgeon:
             edits=plan["edits"],
             observations=data["observations"],
         )
-        if state.get("automatic_research") and not plan["edits"]:
-            for field in ("stop_reason", "next_test"):
+        if automatic and not plan["edits"]:
+            for field in ("next_test", "stop_reason"):
                 value = plan.get(field)
                 if isinstance(value, str) and value.strip():
                     decision[field] = value.strip()[:4000]

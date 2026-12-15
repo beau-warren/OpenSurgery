@@ -321,6 +321,7 @@ class Terminal:
                     "title-shadow": "#52606c nobold",
                     "edge": "bg:#181a1c #697074",
                     "hint": "bg:#ffffff #a31d24 bold",
+                    "pause": "#ff7575 bold",
                     "confirm": "bg:#c41e2d #ffffff bold",
                     "input": "bg:#161819 #fff9ec",
                     "menu": "bg:#383d40 #ebe9df",
@@ -345,7 +346,7 @@ class Terminal:
             if idle >= IDLE_SHUTDOWN:
                 self.rental_ending = True
                 self.paused.set()
-                self.say("One hour idle. Saving progress and shutting down the GPU.")
+                self.say("One hour idle. Saving progress and shutting down the GPU.", style="class:pause")
                 break
             if idle >= IDLE_WARNING and not self.idle_warned:
                 self.idle_warned = True
@@ -493,8 +494,8 @@ class Terminal:
         with self.guard:
             lines = self.lines[self.wrapped_count :]
         before = len(self.wrapped)
-        for line in lines:
-            self.wrapped.extend(textwrap.wrap(line, width) or [""])
+        for style, line in lines:
+            self.wrapped.extend((style, part) for part in textwrap.wrap(line, width) or [""])
         if before and self.scroll:
             self.scroll += len(self.wrapped) - before
         self.wrapped_count += len(lines)
@@ -504,25 +505,29 @@ class Terminal:
         height = self.transcript_height()
         self.scroll = min(self.scroll, max(0, len(self.wrapped) - height))
         end = len(self.wrapped) - self.scroll
-        return "\n".join(" " + line for line in self.wrapped[max(0, end - height) : end])
+        rows = self.wrapped[max(0, end - height) : end]
+        return [(style, ("\n " if i else " ") + line) for i, (style, line) in enumerate(rows)]
 
-    def say(self, message):
+    def say(self, message, *, style=""):
         with self.guard:
             self.lines.extend(
-                "".join(ch if ch.isprintable() else " " for ch in line)
+                (style, "".join(ch if ch.isprintable() else " " for ch in line))
                 for line in str(message).splitlines()
             )
         self.app.invalidate()
 
     def request_pause(self):
         self.paused.set()
-        self.say("Pause requested. The worker will finish the current operation and save its progress.")
+        self.say(
+            "Pause requested. The worker will finish the current operation and save its progress.",
+            style="class:pause",
+        )
 
     def submit(self, val):
         cmd = val.strip().lower().replace("\\", "/")
         if cmd == "/quit":
             self.shutdown()
-        elif cmd == "/pause & save checkpoint" or (self.busy and not self.waiting and "pause" in cmd):
+        elif cmd in {"/pause", "/pause & save checkpoint"}:
             self.request_pause()
             if self.waiting:
                 self.answers.put(None)

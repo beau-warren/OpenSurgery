@@ -53,7 +53,11 @@ def inspect(files):
 
 
 def validate(edit, catalog):
-    if not isinstance(edit, dict) or edit.get("tensor") not in catalog:
+    if (
+        not isinstance(edit, dict)
+        or not isinstance(edit.get("tensor"), str)
+        or edit["tensor"] not in catalog
+    ):
         raise ValueError("Choose a tensor from the patient inventory")
     start, count = edit.get("start"), edit.get("count")
     if type(start) is not int or type(count) is not int or start < 0 or count < 1:
@@ -61,7 +65,7 @@ def validate(edit, catalog):
     if start + count > math.prod(catalog[edit["tensor"]]["shape"]):
         raise ValueError("Weight slice exceeds tensor shape")
     value = edit.get("value")
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max:
         raise ValueError("Weight operation requires a finite value")
     if (
         edit.get("op") not in ("scale", "add", "set")
