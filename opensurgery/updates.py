@@ -5,7 +5,7 @@ from pathlib import Path
 from .engine_install import latest
 from .storage import HOME, ROOT, credentials
 
-ORIGIN = "https://github.com/beau-warren/OpenSurgery.git"
+ORIGIN = "https://github.com/beau-warren/OpenSurgery-Workbench.git"
 # Git invokes the helper using its credential protocol. The token travels through
 # the child environment and the private credential pipe, never an argument or URL.
 HELPER = """!f() { if test "$1" = get; then printf 'username=x-access-token\\npassword=%s\\n' "$OPENSURGERY_GIT_TOKEN"; fi; }; f"""

@@ -9,8 +9,8 @@ OpenSurgery is a Linux terminal workbench for investigating and editing open-wei
 Use Linux on x86-64 or ARM64, Python 3.11 or newer with `venv` and `pip`, Git, and an interactive terminal. For remote GPU work, also install the OpenSSH client with `ssh`, `scp` and `ssh-keygen`. You need repository access if GitHub prompts you to sign in.
 
 ```bash
-git clone --depth 1 --single-branch --branch main https://github.com/beau-warren/OpenSurgery.git
-cd OpenSurgery
+git clone --depth 1 --single-branch --branch main https://github.com/beau-warren/OpenSurgery-Workbench.git
+cd OpenSurgery-Workbench
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ./opensurgery.sh demo
