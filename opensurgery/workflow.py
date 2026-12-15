@@ -7,6 +7,7 @@ from pathlib import Path
 from . import hub, investigation, research, weights
 from .cloud import Remote, final_answer, rental
 from .storage import read, save, write_file
+from .surgeon import mode_label
 
 
 def prepare_inputs(session, state, token, choose_split=None):
@@ -479,9 +480,11 @@ def audit_report(session, state):
         )
         for index, record in enumerate(rounds, 1):
             plan = record["proposal"]
+            designer = record.get("surgeon") or state["surgeon"]
             rows.extend(
                 [
                     f"### Round {index} · {record['status']} · after {record['checkpoint']['step_count']} edits\n",
+                    f"Design · {designer['model']} · {mode_label(designer)}\n",
                     f"Goal · {record['goal']}\n",
                     f"Hypothesis · {plan['hypothesis']}\n",
                     f"Expected · {plan['expected']}\n",
@@ -519,6 +522,8 @@ def audit_report(session, state):
                         f"{differences[0]:.6g} on target and {differences[1]:.6g} on control"
                     )
             if "assessment" in record:
+                if reviewer := record.get("reviewer"):
+                    rows.append(f"Review · {reviewer['model']} · {mode_label(reviewer)}\n")
                 rows.append("\nSurgeon assessment · " + record["assessment"]["evidence"] + "\n")
                 if reason := record["assessment"].get("stop_reason"):
                     rows.append("Reason to stop · " + reason + "\n")

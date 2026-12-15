@@ -318,6 +318,11 @@ def experiment_key(plan):
     )
 
 
+def same_surgeon(first, second):
+    """Reasoning preferences can change while an experiment is partially measured."""
+    return all(first.get(k) == second.get(k) for k in ("provider", "model", "auth"))
+
+
 def review(
     session,
     rounds,
@@ -339,7 +344,7 @@ def review(
     pending = previous and previous["status"] in ("proposed", "accepted", "measured")
     if pending and not remaining(previous):
         return previous
-    current = previous if pending and previous["surgeon"] == state["surgeon"] else None
+    current = previous if pending and same_surgeon(previous["surgeon"], state["surgeon"]) else None
     duplicates = 0
     while not ui.paused.is_set():
         if current is None:

@@ -36,10 +36,19 @@ Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to t
 | Setting | When to use it |
 | --- | --- |
 | `/surgeon` → `/subscriptions` | Sign in to a supported provider or enter your own surgeon API key. Choose a model with `/surgeon model`. |
+| `/surgeon` → `/surgeon mode` | Choose a mode for new sessions or a saved session. Changing the mode preserves the current plan and measurements. |
 | `/settings` → `/tool APIs` | Add a Lambda key for GPU work, a Hugging Face token for restricted downloads or private publication, or a GitHub token for private updates. |
 | `/settings` → `/GPU budget` | Set a default or session budget in USD per rental. Confirm or change it when starting a session or reviewing a quote. |
 
 Key entry is masked. Saved API keys are plain text in the local `.env` file with owner-only permissions. Account data, model files, SSH keys, transcripts and reports live under `.opensurgery/`. Both locations are excluded from Git. Keep them private. The surgeon provider receives goal text, selected examples, model samples and relevant patient replies. Use data you have permission to share.
+
+## Choose who reviews the evidence
+
+**Single surgeon** is the default, including for sessions saved before the mode selector was added. OpenSurgery disables delegation in its Open Interpreter requests. For supported OpenAI subscription models, you can choose a reasoning level such as Max while keeping one surgeon.
+
+For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Select a model that advertises Ultra and choose **Ultra · lead surgeon with subagents**. The lead can ask up to four reviewers at once to examine patient behavior, candidate mechanisms, controls or competing explanations. The lead decides when to delegate and returns one proposal. Ultra can increase subscription usage and time spent waiting on a rented GPU. The reviewers receive no separate GPU rentals or authority to save edits or upload models.
+
+The header shows the selected mode. To change an existing session before resuming it, finish any active rental, then choose `/surgeon mode` → **Saved session**. Select the session and the new mode. This leaves the default for future sessions unchanged. The research record identifies the mode used for design and review. An Ultra label indicates that delegation was available, without implying that reviewers participated in every decision.
 
 ## Try a session
 

@@ -5,6 +5,7 @@ from difflib import SequenceMatcher
 from html import escape
 
 from .storage import write_file
+from .surgeon import mode_label
 
 
 def describe_edit(edit, index):
@@ -205,6 +206,10 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
     if source and 1 <= source <= len(rounds):
         r = rounds[source - 1]
         proposal = r["proposal"]
+        if designer := r.get("surgeon"):
+            parts.append(f"<p>Design · {text(designer['model'])} · {mode_label(designer)}</p>")
+        if reviewer := r.get("reviewer"):
+            parts.append(f"<p>Review · {text(reviewer['model'])} · {mode_label(reviewer)}</p>")
         parts.extend(
             [
                 f"<small>Round {source} · Expected result</small><p>{text(proposal['expected'])}</p>",

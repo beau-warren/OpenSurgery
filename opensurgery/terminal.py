@@ -46,6 +46,7 @@ MENU = [
     "/surgeon",
     "/settings",
     "/surgeon model",
+    "/surgeon mode",
     "/chat with surgeon",
     "/resume surgery session",
     "/run surgery",
