@@ -348,10 +348,9 @@ class Workbench:
                 )
                 label = "Exact model ID"
         default = previous if previous in models or not models else models[0]
-        model = self.ui.ask(label, default, choices=models, custom=True)
-        if not model:
-            raise ValueError("Enter a model ID to select a surgeon.")
-        return model
+        return self.ask_required(
+            label, "Enter a model ID to select a surgeon.", default, choices=models, custom=True
+        )
 
     def handoff(self, url, prompt):
         folder = self.session or HOME
@@ -368,21 +367,78 @@ class Workbench:
     def engine(self, state):
         return surgeon.Surgeon(state["surgeon"], credentials(), self.handoff)
 
-    def start(self):
-        name = self.ui.ask("Name of surgery session")
-        patient = hub.repo_id(self.ui.ask("Hugging Face source model"))
-        output = hub.repo_id(self.ui.ask("New private Hugging Face destination (owner/name)"))
-        if "/" not in output or output.lower() == patient.lower():
-            raise ValueError("Choose a distinct owner/model output repository")
-        selected = self.prefs.get("surgeon") or self.choose_surgeon()
-        dataset = self.ui.ask("Training dataset · Enter to let the surgeon plan without a dataset")
+    def ask_required(self, label, guidance, *args, **kwargs):
+        while True:
+            value = self.ui.ask(label, *args, **kwargs).strip()
+            if value:
+                return value
+            self.ui.say(guidance)
+
+    def ask_source(self, *, dataset=False):
         if dataset:
-            dataset = hub.repo_id(dataset, "dataset")
-        goal = self.ui.ask("Describe the target behavior and constraints")
+            label = "Training dataset · Enter to let the surgeon plan without a dataset"
+            hint = "Enter owner/dataset or its Hugging Face dataset URL, or press Enter to skip."
+        else:
+            label = "Hugging Face source model"
+            hint = "Enter a model ID like Qwen/Qwen3-0.6B or its Hugging Face model URL."
+        while True:
+            value = self.ui.ask(label).strip()
+            if dataset and not value:
+                return ""
+            try:
+                return hub.repo_id(value, "dataset" if dataset else "model")
+            except ValueError:
+                self.ui.say(hint)
+
+    def ask_destination(self, patient):
+        owner = ""
+        while True:
+            label = (
+                f"New private model name under {owner}"
+                if owner
+                else "Hugging Face output account or owner/model"
+            )
+            value = self.ui.ask(label).strip()
+            if owner and "/" not in value and value:
+                value = f"{owner}/{value}"
+            try:
+                output = hub.repo_id(value)
+            except ValueError:
+                if owner:
+                    self.ui.say(f"Enter a model name like my-edited-model for {owner}, without spaces.")
+                else:
+                    self.ui.say("Enter your Hugging Face username, organization or owner/model.")
+                continue
+            if "/" not in output:
+                owner = output
+                self.ui.say(
+                    f"Choose a name for your edited model, for example {owner}/my-edited-model. "
+                    "You can also enter a full owner/model to change accounts."
+                )
+                continue
+            if output.casefold() == patient.casefold():
+                self.ui.say("That is the source model. Choose a different private destination.")
+                continue
+            self.ui.say(
+                f"Private destination · {output} · Upload requires your approval after editing."
+            )
+            return output
+
+    def start(self):
+        name = self.ask_required("Name of surgery session", "Enter a session name, for example test-1.")
+        patient = self.ask_source()
+        output = self.ask_destination(patient)
+        selected = self.prefs.get("surgeon") or self.choose_surgeon()
+        dataset = self.ask_source(dataset=True)
+        goal = self.ask_required(
+            "Describe the target behavior and constraints",
+            "Enter a goal describing what you want the edited model to do differently.",
+        )
         budget = self.ask_budget("Session")
         self.session = new_session(
             name, patient, output, selected, dataset, goal, gpu_budget_usd=budget
         )
+        self.ui.say(f"Session {name} saved locally. Use /run surgery to continue if preparation stops.")
         self.run_surgery()
 
     def select_session(self):
@@ -1292,6 +1348,7 @@ class Workbench:
                 return
             self.ui.busy = True
             self.ui.paused.clear()
+            previous = self.session
             try:
                 self.dispatch(command)
             except InputCancelled:
@@ -1300,6 +1357,10 @@ class Workbench:
                 self.ui.say(f"{type(exc).__name__} · {exc}")
                 if self.session and self.state().get("lease"):
                     self.ui.say("A rental may still be active. Use /recover GPU.")
+                elif self.session and self.session != previous:
+                    self.ui.say(
+                        "Session saved. Use /settings to check account access or /run surgery to retry."
+                    )
             finally:
                 self.ui.busy = False
                 self.ui.app.invalidate()

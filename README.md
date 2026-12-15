@@ -44,10 +44,12 @@ Key entry is masked. Saved API keys are plain text in the local `.env` file with
 ## Try a session
 
 1. Choose `/start new surgery`. Give the session a name and enter a Hugging Face model ID for a compatible Transformers safetensors checkpoint. Allow disk space for the original model and a copy of the affected shard for each committed edit.
-2. Supply a distinct private destination such as `your-account/metric-format-test`. Publication requires a separate `UPLOAD` confirmation. You can keep the results local.
+2. Enter your Hugging Face username or organization, then choose a name for the edited model. You can also enter both together, such as `your-account/metric-format-test`. Choose a destination different from the source. Publication requires a separate `UPLOAD` confirmation. You can keep the results local.
 3. Choose a training dataset or leave it blank to let the surgeon design an interview. Enter a goal directly in the workbench. No Markdown input file is required.
 
    > When converting meters to centimeters, return only the number and unit. Preserve accuracy on other arithmetic tasks.
+
+   If a field is invalid, correct it at the same prompt. Your earlier answers are kept. After the session is saved, use `/run surgery` to retry interrupted preparation.
 
 4. Choose a quote and confirm the red launch prompt when ready to incur GPU charges. The quote estimates the first stage. With an integrated surgeon, `/run surgery` can interview the patient, inspect weights and run up to three diagnostic rounds covering 12 matched prompt pairs in total per run. The surgeon can screen four attention heads and four neurons from different layers per pair and retest earlier candidates. Temporary activation masks leave the checkpoint intact. Use `/pause & save checkpoint` to stop. Manual handoff providers still require you to relay their replies.
 5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. If the evidence remains inconclusive the surgeon stops without committing an edit. Use `/investigate` for individual experiment review, including any temporary weight trials.
