@@ -1,0 +1,1196 @@
+import argparse
+import json
+import os
+import shutil
+import signal
+import sys
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+from . import cloud, hub, investigation, surgeon, updates, weights, workflow
+from .desktop import install_shortcut
+from .menu import menu_label
+from .storage import (
+    HOME,
+    KEYS,
+    ROOT,
+    credentials,
+    lock,
+    new_session,
+    read,
+    save,
+    set_key,
+    write_file,
+)
+from .terminal import BLURB, GPU_DOTS, MENU, InputCancelled, Terminal, patient_line
+
+
+class Workbench:
+    def __init__(self, ui):
+        self.ui = ui
+        self.session = None
+        self.upload_percent = None
+        self.rental_stack = None
+        self.worker = None
+        self.quote = None
+        self.original_staged = False
+        self.prefs = read(HOME / "preferences.json", {})
+        self.ui.status = self.status
+
+    def state(self):
+        if not self.session:
+            raise ValueError("Select /start new surgery or /resume surgery session")
+        return read(self.session / "session.json")
+
+    @contextmanager
+    def locked_state(self):
+        if not self.session:
+            raise ValueError("Select /start new surgery or /resume surgery session")
+        with lock(self.session):
+            yield self.state()
+
+    def status(self):
+        state = self.state() if self.session else {}
+        selected = state.get("surgeon") or self.prefs.get("surgeon") or {}
+        gpu = state.get("gpu", "Off")
+        if gpu == "Model Download" and self.upload_percent is not None:
+            gpu = "Running"
+        lease = state.get("lease") or {}
+        meter = "\n " + cloud.meter(lease) if "started_at" in lease else ""
+        return [
+            ("", f" {state.get('name', 'OpenSurgery')}   ·   {state.get('status', 'Ready')}\n"),
+            *patient_line(state.get("patient", "—"), selected.get("model", "—"), self.upload_percent),
+            ("", "\n GPU  "),
+            GPU_DOTS.get(gpu, ("", "")),
+            ("", f"{gpu}    Mode  {state.get('mode', 'Surgery')}{meter}"),
+        ]
+
+    def update_upload(self, percent):
+        self.upload_percent = percent
+        self.ui.app.invalidate()
+
+    def remote(self, instance, session, identity):
+        return cloud.Remote(instance, session, identity, on_upload=self.update_upload)
+
+    @contextmanager
+    def rental_scope(self, state):
+        """One lazy rental for all stages of a command, including operator decisions."""
+        if self.rental_stack is not None:
+            yield
+            return
+        try:
+            with ExitStack() as stack:
+                self.rental_stack = stack
+                yield
+        finally:
+            self.rental_stack = None
+            self.ui.rental_active = False
+            self.worker = None
+            self.original_staged = False
+            if self.quote is not None:
+                self.quote = None
+                state["mode"] = "Surgery"
+                if self.ui.paused.is_set() and state["status"] in ("Planned", "Editing"):
+                    state["status"] = "Paused"
+                save(self.session / "session.json", state)
+                if not state.get("lease"):
+                    self.ui.say("Progress saved locally. GPU shut down.")
+
+    def budget_reached(self):
+        self.ui.paused.set()
+        self.ui.say("GPU budget reached. Requesting shutdown and keeping the last verified checkpoint.")
+
+    def additional_cost(self, state, minutes, transfer_bytes=0):
+        if not self.quote or "hourly_usd" not in self.quote:
+            return True
+        minutes += transfer_bytes / (self.quote["transfer_mib_s"] * 1024**2 * 60)
+        cost = self.quote["hourly_usd"] * minutes / 60
+        remaining = self.quote["budget_usd"] - cloud.rental_cost(state["lease"])[1]
+        self.ui.say(
+            f"Estimated additional GPU time {minutes:.1f} min · ${cost:.3f} · "
+            f"${max(0, remaining):.3f} remaining in this rental"
+        )
+        if cost > remaining:
+            self.ui.say("Estimate exceeds the remaining budget. Pause and resume with a new quote.")
+            return False
+        return True
+
+    def staged_worker(self, state, mode, minutes, transfer_bytes=0):
+        if self.ui.paused.is_set():
+            return None
+        if self.worker is not None:
+            if not self.additional_cost(state, minutes, transfer_bytes):
+                self.ui.paused.set()
+                return None
+            self.ui.say("Continuing on the running GPU with the staged checkpoint.")
+            return self.worker
+        approved = self.approve_rental(state, mode, minutes)
+        if not approved or self.ui.paused.is_set():
+            return None
+        client, self.quote, ssh = approved
+        instance = self.rental_stack.enter_context(
+            cloud.rental(self.session, state, client, self.quote, ssh[0], on_limit=self.budget_reached)
+        )
+        self.ui.rental_active = True
+        self.worker = self.remote(instance, self.session, ssh[1])
+        if self.ui.paused.is_set():
+            return None
+        self.worker.prepare()
+        if self.ui.paused.is_set():
+            return None
+        self.worker.stage(hub.current_files(state))
+        return None if self.ui.paused.is_set() else self.worker
+
+    def setup(self):
+        current = credentials()
+        for key, (label, *_) in KEYS.items():
+            value = self.ui.ask(
+                f"{label} API key · Enter to " + ("keep saved" if current[key] else "skip"), secret=True
+            )
+            if value:
+                set_key(key, value)
+        if (ROOT / ".env").exists():
+            (ROOT / ".env").chmod(0o600)
+        self.prefs["gpu_budget_usd"] = self.ask_budget("Default")
+        self.prefs["onboarded"] = True
+        save(HOME / "preferences.json", self.prefs)
+
+    def budget(self, state=None):
+        amount = (state or {}).get("gpu_budget_usd")
+        if amount is None:
+            amount = self.prefs.get("gpu_budget_usd", cloud.DEFAULT_GPU_BUDGET)
+        return cloud.budget_usd(amount)
+
+    def ask_budget(self, scope, state=None):
+        while True:
+            value = self.ui.ask(f"{scope} GPU budget per rental in USD", f"{self.budget(state):.2f}")
+            try:
+                return cloud.budget_usd(value)
+            except ValueError as error:
+                self.ui.say(str(error))
+
+    def budget_settings(self):
+        if (
+            self.session
+            and self.pick("GPU budget", ["This session", "Default for new sessions"]) == "This session"
+        ):
+            with self.locked_state() as state:
+                if state.get("lease"):
+                    raise ValueError("Recover this rental before changing its budget.")
+                state["gpu_budget_usd"] = self.ask_budget("Session", state)
+                save(self.session / "session.json", state)
+        else:
+            self.prefs["gpu_budget_usd"] = self.ask_budget("Default")
+            save(HOME / "preferences.json", self.prefs)
+        self.ui.say("GPU budget saved. Every launch still requires confirmation.")
+
+    def pick(self, label, options, default=None):
+        value = self.ui.ask(label, default or options[0], choices=options)
+        for option in options:
+            if menu_label(value) == menu_label(option):
+                return option
+        raise ValueError("Choose a listed option")
+
+    def desktop_shortcut(self):
+        self.ui.say(f"Desktop shortcut ready · {install_shortcut(ROOT)}")
+
+    def offer_desktop_shortcut(self):
+        if self.prefs.get("desktop_shortcut_offered"):
+            return
+        answer = self.ui.ask("Add the OS shortcut to your desktop? (y/N)")
+        if answer.casefold() in {"yes", "y"}:
+            self.desktop_shortcut()
+        self.prefs["desktop_shortcut_offered"] = True
+        save(HOME / "preferences.json", self.prefs)
+
+    def edit_key(self, key):
+        label = KEYS[key][0]
+        status = "configured" if credentials()[key] else "unset"
+        value = self.ui.ask(
+            f"{label} API key ({status}) · Enter to keep · /clear to remove", secret=True
+        )
+        if not value:
+            return
+        updated = "" if value == "/clear" else value
+        set_key(key, updated)
+        self.ui.say(f"{label} API key " + ("saved." if updated else "removed from .env."))
+        if credentials()[key] != updated:
+            self.ui.say(f"The shell environment supplies the active {label} key.")
+
+    def tool_apis(self):
+        provider_keys = {info[0] for info in surgeon.PROVIDERS.values()}
+        tools = {label: key for key, (label, *_) in KEYS.items() if key not in provider_keys}
+        tool = self.pick("Tool API", list(tools))
+        self.edit_key(tools[tool])
+
+    def subscription_account(self, provider, *, sign_out=False, browser=False):
+        if provider == "OpenAI":
+            args = (
+                [surgeon.binary(), "logout"]
+                if sign_out
+                else [surgeon.binary(), "login", "--device-auth"]
+            )
+            self.ui.interactive(args, surgeon.environment(), HOME)
+            return "login"
+        if browser or not shutil.which(surgeon.native_name(provider)):
+            action = "Sign out or switch accounts" if sign_out else "Sign in or switch accounts"
+            self.ui.say(
+                f"{action} at {surgeon.BROWSER[provider]}. Browser handoff uses that browser session."
+            )
+            return "browser"
+        env, work = surgeon.native_context(provider)
+        if provider == "Gemini":
+            self.ui.say(
+                "In Gemini, use /logout to sign out or switch accounts. Exit the CLI to return here."
+            )
+            args = ["agy"]
+        else:
+            args = ["grok", "logout"] if sign_out else ["grok", "login", "--device-auth"]
+        self.ui.interactive(args, env, work)
+        return "native"
+
+    def subscriptions(self):
+        provider = self.pick("Surgeon account", list(surgeon.PROVIDERS))
+        options = ["Subscription sign-in", "Update API key", "Subscription sign-out"]
+        if provider in surgeon.BROWSER:
+            options.append("Browser handoff account")
+        action = self.pick(provider, options)
+        if action == "Update API key":
+            self.edit_key(surgeon.PROVIDERS[provider][0])
+        else:
+            saved = self.prefs.get("surgeon", {})
+            preferred = self.prefs.get("surgeon_auth", {}).get(provider)
+            if preferred is None and saved.get("provider") == provider:
+                preferred = saved.get("auth")
+            sign_out = action == "Subscription sign-out"
+            mode = self.subscription_account(
+                provider,
+                sign_out=sign_out,
+                browser=action == "Browser handoff account" or (sign_out and preferred == "browser"),
+            )
+            if not sign_out:
+                self.prefs.setdefault("surgeon_auth", {})[provider] = mode
+                save(HOME / "preferences.json", self.prefs)
+
+    def choose_surgeon(self):
+        keys = credentials()
+        providers = list(surgeon.PROVIDERS)
+        default = next((p for p in providers if keys[surgeon.PROVIDERS[p][0]]), providers[0])
+        current = (self.state().get("surgeon") if self.session else None) or self.prefs.get(
+            "surgeon", {}
+        )
+        provider = self.pick("Surgeon provider", providers, current.get("provider", default))
+        current = current if current.get("provider") == provider else {}
+        var = surgeon.PROVIDERS[provider][0]
+        modes = {"API key": "api"}
+        if provider == "OpenAI":
+            modes["Use subscription"] = "login"
+        elif shutil.which(surgeon.native_name(provider)):
+            modes["Use subscription"] = "native"
+            modes["Subscription sign-in"] = "native"
+        if provider in surgeon.BROWSER:
+            modes["Browser handoff"] = "browser"
+        preferred = self.prefs.get("surgeon_auth", {}).get(provider)
+        if current and (self.session or preferred is None):
+            preferred = current.get("auth", "api")
+        default = "API key" if keys[var] else next(label for label in modes if label != "API key")
+        default = next((label for label, mode in modes.items() if mode == preferred), default)
+        auth = self.pick("Authentication", list(modes), default)
+        mode = modes[auth]
+        if mode == "api" and not keys[var]:
+            self.edit_key(var)
+            keys = credentials()
+        elif auth == "Subscription sign-in" or (mode == "login" and not surgeon.chatgpt_signed_in()):
+            self.subscription_account(provider)
+
+        previous = current.get("model", "") if current.get("auth", "api") == mode else ""
+        model = self.choose_model(provider, mode, previous, keys[var] if mode == "api" else None)
+        selected = dict(provider=provider, model=model, auth=mode)
+        self.prefs.setdefault("surgeon_auth", {})[provider] = mode
+        self.prefs["surgeon"] = selected
+        save(HOME / "preferences.json", self.prefs)
+        return selected
+
+    def choose_model(self, provider, mode, previous, key):
+        if mode == "browser":
+            self.ui.say(f"Select the model in your signed-in browser at {surgeon.BROWSER[provider]}.")
+            models = ["Choose in browser"]
+            if previous and previous not in models:
+                models.append(previous)
+            label = "Browser model or label"
+        else:
+            label = "Open Interpreter model catalog" if mode == "login" else f"{provider} model IDs"
+            self.ui.say(f"Loading {label}…")
+            models = surgeon.model_list(provider, mode, key)
+            if not models:
+                self.ui.say(
+                    "Model catalog unavailable. Check your account in /surgeon → /subscriptions "
+                    "or enter an exact model ID."
+                )
+                label = "Exact model ID"
+        default = previous if previous in models or not models else models[0]
+        model = self.ui.ask(label, default, choices=models, custom=True)
+        if not model:
+            raise ValueError("Enter a model ID to select a surgeon.")
+        return model
+
+    def handoff(self, url, prompt):
+        folder = self.session or HOME
+        path = folder / "surgeon-request.txt"
+        write_file(path, prompt.encode())
+        self.ui.say(
+            f"Send the contents of {path} to your selected model at {url}. Paste one-line JSON or enter the path of a saved reply."
+        )
+        answer = self.ui.ask("Surgeon JSON or response file")
+        if not answer.lstrip().startswith(("{", "```")):
+            return Path(answer).expanduser().read_text()
+        return answer
+
+    def engine(self, state):
+        return surgeon.Surgeon(state["surgeon"], credentials(), self.handoff)
+
+    def start(self):
+        name = self.ui.ask("Name of surgery session")
+        patient = hub.repo_id(self.ui.ask("Hugging Face source model"))
+        output = hub.repo_id(self.ui.ask("New private Hugging Face destination (owner/name)"))
+        if "/" not in output or output.lower() == patient.lower():
+            raise ValueError("Choose a distinct owner/model output repository")
+        selected = self.prefs.get("surgeon") or self.choose_surgeon()
+        dataset = self.ui.ask("Training dataset · Enter to let the surgeon plan without a dataset")
+        if dataset:
+            dataset = hub.repo_id(dataset, "dataset")
+        goal = self.ui.ask("Describe the target behavior and constraints")
+        budget = self.ask_budget("Session")
+        self.session = new_session(
+            name, patient, output, selected, dataset, goal, gpu_budget_usd=budget
+        )
+        self.run_surgery()
+
+    def select_session(self):
+        sessions = sorted(
+            (HOME / "sessions").glob("*/session.json"), key=lambda p: p.stat().st_mtime, reverse=True
+        )
+        if not sessions:
+            raise ValueError("No saved sessions")
+        options = {
+            f"{s['name']} · {s['status']} · {p.parent.name[:8]}": p.parent
+            for p in sessions
+            for s in [read(p)]
+        }
+        self.session = options[self.pick("Select session", list(options))]
+
+    def resume(self):
+        self.select_session()
+        s = self.state()
+        if s.get("lease"):
+            self.ui.say("This session has a recorded rental. Use /recover GPU to confirm termination.")
+        elif s["status"] in ("Paused", "Editing", "Planned", "New", "Needs evidence"):
+            self.run_surgery()
+        else:
+            self.ui.say(
+                "Session loaded. Use /evaluate patient, /chat with patient, /publish checkpoint or /report."
+            )
+
+    def approve_rental(self, state, mode, minutes):
+        keys = credentials()
+        client = cloud.Lambda(keys["LAMBDA_API_KEY"])
+        edits = []
+        if mode == "surgery":
+            catalog = read(self.session / "inventory.json")
+            edits = [
+                catalog[e["tensor"]]["file"] for e in state["plan"]["edits"][len(state["steps"]) :]
+            ]
+        rate = float(self.prefs.get("transfer_mib_s", 15))
+        minute_budget = minutes
+        while True:
+            budget = self.budget(state)
+            offers = cloud.quotes(
+                client.offers(),
+                hub.current_files(state),
+                mode,
+                edits=edits,
+                minutes=minute_budget,
+                transfer_mib_s=rate,
+            )
+            if not offers:
+                raise ValueError("No suitable single-GPU capacity. Run the command again to refresh.")
+            quote_choices = {}
+            for q in [offer for offer in offers if offer["total_usd"] <= budget][:20]:
+                label = (
+                    f"{q['instance']} · {q['region']} · {q['gpu_gb']} GB · "
+                    f"${q['hourly_usd']:.2f}/h · {q['minutes']:.1f} min · ${q['total_usd']:.3f} estimated"
+                )
+                quote_choices[label] = q
+            self.ui.say(
+                f"Includes 8 min for boot/build, {minute_budget} min of work and transfer at {rate} MiB/s. "
+                "The first quote has the lowest estimated rental cost. Estimates exclude surgeon API fees."
+            )
+            if not quote_choices:
+                self.ui.say(
+                    f"Lowest estimate ${offers[0]['total_usd']:.3f} exceeds this rental's budget."
+                )
+            choice = self.pick(
+                f"GPU rental quote · ${budget:.2f} budget",
+                [*quote_choices, "Change GPU budget", "Refresh", "Revise timing", "Cancel"],
+                default=None if quote_choices else "Cancel",
+            )
+            if choice == "Change GPU budget":
+                state["gpu_budget_usd"] = self.ask_budget("Session", state)
+                save(self.session / "session.json", state)
+                continue
+            if choice == "Refresh":
+                continue
+            if choice == "Revise timing":
+                minute_budget = float(self.ui.ask("Workload minutes", str(minute_budget)))
+                rate = float(self.ui.ask("Measured transfer MiB/s", str(rate)))
+                continue
+            if choice == "Cancel":
+                return None
+            quote = quote_choices[choice]
+            quote["budget_usd"] = budget
+            self.ui.say(f"{mode.capitalize()} · {choice}")
+            self.ui.say(
+                f"GPU stays rented through review and approved work. ${budget:.2f} per rental "
+                f"allows about {60 * budget / quote['hourly_usd']:.1f} min including idle time. "
+                "Warning at 30 idle min, save and stop at 60 or sooner at budget. "
+                "Estimated cost only. Provider shutdown delays can increase the bill."
+            )
+            approval = self.ui.ask("PRESS ENTER TO LAUNCH GPU INSTANCE", confirm=True)
+            if approval is not True or self.ui.paused.is_set():
+                return None
+            quote["approved_at"] = time.time()
+            save(self.session / "approved-quote.json", quote)
+            return client, quote, cloud.ssh_identity(client, HOME)
+
+    def choose_planning_split(self, repo, splits, token):
+        options = {f"Use {s['config']}/{s['split']} for planning": s for s in splits}
+        companion = "hirundo-io/StateCensor-Realignment-SFT"
+        companion_option = f"Use {companion}"
+        choices = list(options)
+        if repo.casefold() == "hirundo-io/statecensor-bench":
+            self.ui.say(
+                "StateCensor-Bench contains evaluation questions. Its companion training dataset includes reference answers."
+            )
+            choices.insert(0, companion_option)
+        self.ui.say("Any examples shown to the surgeon should be excluded from held-out evaluation.")
+        choice = self.pick(f"{repo} has no training split", choices)
+        if choice == companion_option:
+            return hub.dataset_source(companion, token)
+        return options[choice]
+
+    def patient_baseline(self, state, engine, goal):
+        path = self.session / "baselines.json"
+        runs = read(path, [])
+        run = workflow.matching_baseline(runs, state, goal)
+        if run and all("patient_answer" in q for q in run["questions"]):
+            self.ui.say("Reusing the patient’s saved answers for this goal and checkpoint.")
+            return run["questions"]
+
+        ask_patient = "Have the surgeon interview the patient"
+        if (
+            self.pick("Plan without a dataset", [ask_patient, "Plan from the goal alone"])
+            != ask_patient
+        ):
+            return None
+        if run is None:
+            self.ui.say("The surgeon is preparing questions for your goal.")
+            run = dict(
+                goal=goal,
+                checkpoint=workflow.checkpoint_identity(state),
+                surgeon=state["surgeon"],
+                questions=engine.baseline_questions(state["patient"], goal),
+            )
+            runs.append(run)
+            save(path, runs)
+        pending = [q for q in run["questions"] if "patient_answer" not in q]
+        self.ui.say(
+            f"Patient baseline · {len(pending)} of {len(run['questions'])} need a complete answer"
+        )
+        for question in pending:
+            self.ui.say(question["prompt"])
+        if self.ui.paused.is_set():
+            raise InputCancelled("Baseline paused")
+        with self.rental_scope(state):
+            remote = self.staged_worker(state, "baseline", max(2, len(pending)))
+            if remote is None:
+                self.ui.say("Questions saved. Use /run surgery to return to planning.")
+                raise InputCancelled("Baseline cancelled")
+            state["mode"] = "Patient baseline"
+            save(self.session / "session.json", state)
+            with remote.conversation(remember_history=False) as ask:
+                for q in pending:
+                    if self.ui.paused.is_set():
+                        raise InputCancelled("Baseline paused")
+                    q["patient_answer"] = ask(q["prompt"])
+                    q["finish_reason"] = "stop"
+                    save(path, runs)
+                    self.ui.say(f"{q['prompt']}\nPatient · {q['patient_answer']}")
+            state["mode"] = "Surgeon review"
+            save(self.session / "session.json", state)
+            if self.ui.paused.is_set():
+                raise InputCancelled("Baseline paused")
+        return run["questions"]
+
+    def investigate(self, state, engine, baseline):
+        path = self.session / "investigations.json"
+        rounds = read(path, [])
+        files = hub.current_files(state)
+        catalog = weights.inspect(files)
+        save(self.session / "inventory.json", catalog)
+        held_out = [
+            case["prompt"] for case in read(self.session / "evaluation.json", {}).get("cases", [])
+        ]
+        while not self.ui.paused.is_set():
+            matched = workflow.matching_rounds(rounds, state)
+            context = dict(
+                session=workflow.surgeon_context(state),
+                planning_examples=state.get("training"),
+                patient_baseline=baseline,
+                investigations=investigation.evidence(matched),
+                evaluation=workflow.grade_summary(self.session, state),
+            )
+            current = investigation.review(
+                self.session,
+                rounds,
+                matched[-1] if matched else None,
+                state=state,
+                checkpoint=workflow.checkpoint_identity(state),
+                context=context,
+                catalog=catalog,
+                held_out=held_out,
+                engine=engine,
+                ui=self.ui,
+                pick=self.pick,
+            )
+            if not current or self.ui.paused.is_set():
+                return
+            count = investigation.remaining(current)
+            if count:
+                remote = self.staged_worker(
+                    state, "investigation", count * investigation.MINUTES_PER_COMPARISON
+                )
+                if remote is None:
+                    self.ui.say("Plan saved. Use /investigate to review it again.")
+                    return
+                current["rentals"].append(self.quote)
+                save(path, rounds)
+                state["mode"] = "Investigation"
+                save(self.session / "session.json", state)
+                with remote.investigation() as measure:
+                    investigation.collect(self.session, rounds, current, measure, self.ui)
+                state["mode"] = "Surgeon review"
+                save(self.session / "session.json", state)
+                if investigation.remaining(current):
+                    self.ui.say("Investigation paused. Resume with /investigate.")
+                    return
+            current["status"] = "measured"
+            save(path, rounds)
+            if self.ui.paused.is_set():
+                return
+            self.ui.say("Measurements saved. The surgeon is reviewing the results…")
+            planning = dict(
+                state,
+                files=files,
+                baseline=(baseline or {}).get("questions"),
+                discussion=workflow.surgeon_context(state),
+                investigations=investigation.evidence(workflow.matching_rounds(rounds, state)),
+                evaluation=workflow.grade_summary(self.session, state),
+            )
+            proposal = engine.plan(planning, catalog)
+            proposal["investigation_round"] = next(i for i, r in enumerate(rounds, 1) if r is current)
+            workflow.save_plan(self.session, state, proposal)
+            current.update(status="reviewed", assessment=proposal)
+            save(path, rounds)
+            workflow.audit_report(self.session, state)
+            self.ui.say("Surgeon assessment · " + proposal["evidence"])
+            if proposal["edits"] or self.ui.paused.is_set():
+                return
+            while not self.ui.paused.is_set():
+                stop = "Pause session and shut down GPU" if self.worker else "Finish for now"
+                decision = self.pick(
+                    "More evidence needed",
+                    [stop, "Plan another round", "Discuss findings with surgeon"],
+                )
+                if decision == "Plan another round":
+                    break
+                if decision == stop:
+                    self.ui.say(
+                        "Use /investigate to continue or /chat with surgeon to discuss the findings."
+                    )
+                    return
+                self.discuss_findings(state)
+
+    def run_surgery(self, *, investigation_only=False):
+        with self.locked_state() as state, self.rental_scope(state):
+            if state["lease"]:
+                raise ValueError("Recover the existing rental first")
+            if investigation_only and state["status"] != "Needs evidence":
+                self.ui.say(
+                    "Use /run surgery to review the current plan. Investigations open when evidence is missing."
+                )
+                return
+            keys = credentials()
+            baseline = workflow.matching_baseline(
+                read(self.session / "baselines.json", []), state, state["goal"]
+            )
+            unfinished = baseline and any("patient_answer" not in q for q in baseline["questions"])
+            retry_interview = (
+                state["status"] == "Needs evidence"
+                and unfinished
+                and not workflow.matching_rounds(read(self.session / "investigations.json", []), state)
+            )
+            if not state.get("plan") or retry_interview:
+                self.ui.say("Preparing the pinned patient and requesting the surgeon's edit proposal.")
+                workflow.prepare(
+                    self.session,
+                    state,
+                    self.engine(state),
+                    keys["HF_TOKEN"],
+                    choose_split=self.choose_planning_split,
+                    baseline=self.patient_baseline,
+                )
+                baseline = workflow.matching_baseline(
+                    read(self.session / "baselines.json", []), state, state["goal"]
+                )
+            else:
+                hub.restore(state, keys["HF_TOKEN"])
+            self.consult(state, baseline, keys)
+
+    def discuss_findings(self, state):
+        message = self.ui.ask("Ask the surgeon about the findings · Enter to return")
+        if not message:
+            return
+        if len(message) > 4000:
+            self.ui.say("Use up to 4,000 characters per message.")
+            return
+        response = self.engine(state).ask(
+            'Discuss findings, uncertainties and next steps with the operator. Return {"reply":"..."}. '
+            "This discussion does not authorize edits or further measurements.",
+            dict(
+                session=workflow.surgeon_context(state),
+                investigations=investigation.evidence(
+                    workflow.matching_rounds(read(self.session / "investigations.json", []), state)
+                ),
+                patient_baseline=workflow.matching_baseline(
+                    read(self.session / "baselines.json", []), state, state["goal"]
+                ),
+                evaluation=workflow.grade_summary(self.session, state),
+                message=message,
+            ),
+        )
+        answer = investigation.text_field(response, "reply", 8000)
+        state.setdefault("surgeon_chat", []).append(
+            dict(message=message, reply=answer, proposed_goal=None)
+        )
+        save(self.session / "session.json", state)
+        self.ui.say("Surgeon · " + answer)
+
+    def request_more_evidence(self, state):
+        state.setdefault("plan_revisions", []).append(
+            dict(goal=state["goal"], plan=state["plan"], after_steps=len(state["steps"]))
+        )
+        workflow.save_plan(self.session, state, dict(state["plan"], edits=[]))
+
+    def consult(self, state, baseline, keys):
+        while not self.ui.paused.is_set():
+            if state["status"] == "Needs evidence":
+                self.ui.say("More evidence needed · " + state["plan"]["evidence"])
+                self.investigate(state, self.engine(state), baseline)
+                if state["status"] == "Needs evidence" or self.ui.paused.is_set():
+                    return
+            plan = state["plan"]
+            remaining = plan["edits"][len(state["steps"]) :]
+            if not remaining:
+                self.ui.say(
+                    "All planned edits are checkpointed. Use /publish checkpoint or /evaluate patient."
+                )
+                return
+
+            running = self.worker is not None
+            minutes = max(2, len(remaining))
+            transfer = 0
+            self.ui.say(
+                "Surgeon consultation · examination complete\n"
+                f"Hypothesis · {plan['hypothesis']}\nFindings · {plan['evidence']}\n"
+                f"Confidence · {plan.get('confidence', 'Unspecified')}\n"
+                f"Risks · {plan.get('risks', 'Unassessed')}\n"
+                "Proposed checkpoint changes\n" + json.dumps(remaining, indent=2)
+            )
+            if running:
+                catalog = read(self.session / "inventory.json")
+                files = hub.current_files(state)
+                transfer = sum(files[catalog[e["tensor"]]["file"]].stat().st_size for e in remaining)
+                if not self.additional_cost(state, minutes, transfer):
+                    self.ui.paused.set()
+                    return
+            stop = "Pause session and shut down GPU" if running else "Review later"
+            approve = "Proceed with weight adjustments" if running else "Approve weight edits"
+            decision = self.pick(
+                "Checkpoint changes",
+                [
+                    stop,
+                    approve,
+                    "Discuss findings with surgeon",
+                    "Continue investigation",
+                    "Reject edits",
+                ],
+            )
+            if decision == stop:
+                if running:
+                    self.ui.paused.set()
+                return
+            if decision == "Discuss findings with surgeon":
+                self.discuss_findings(state)
+                continue
+            if decision == "Continue investigation":
+                self.request_more_evidence(state)
+                continue
+            if decision == "Reject edits":
+                state.setdefault("rejected_plans", []).append(
+                    dict(
+                        goal=state["goal"],
+                        checkpoint=workflow.checkpoint_identity(state),
+                        edits=remaining,
+                    )
+                )
+                workflow.save_plan(self.session, state, dict(plan, edits=[]))
+                workflow.audit_report(self.session, state)
+                self.ui.say(
+                    "Remaining edits rejected. Use /investigate or /chat with surgeon to continue."
+                )
+                return
+            if decision != approve or self.ui.paused.is_set():
+                return
+            publish = self.ui.ask(
+                f"Type UPLOAD to authorize a private final or paused checkpoint at {state['output']}. Enter saves locally."
+            )
+            if publish == "UPLOAD" and not keys["HF_TOKEN"]:
+                raise ValueError("Configure a Hugging Face write token before authorizing upload")
+            remote = self.staged_worker(state, "surgery", minutes, transfer)
+            if remote is None:
+                return
+            try:
+                workflow.edit_staged(
+                    self.session,
+                    state,
+                    remote,
+                    self.ui.paused.is_set,
+                    keys["HF_TOKEN"] if publish == "UPLOAD" else None,
+                )
+            finally:
+                workflow.audit_report(self.session, state)
+            self.ui.say(f"{state['status']} · audit at {self.session / 'report.md'}")
+            if state["status"] != "Edited" or self.ui.paused.is_set():
+                return
+            workflow.findings(self.session, state, self.engine(state))
+            if not self.follow_up(state):
+                return
+            baseline = None
+
+    def chat_with_surgeon(self):
+        if not self.session:
+            self.select_session()
+        with self.locked_state() as state:
+            if state.get("lease"):
+                raise ValueError("Finish or recover the current rental before continuing surgeon chat.")
+            engine = self.engine(state)
+            self.ui.say(
+                f"Chat with {state['surgeon']['model']} about {state['name']}. Enter on an empty line to finish."
+            )
+            history = state.setdefault("surgeon_chat", [])
+            if history:
+                self.ui.say("Last surgeon reply · " + history[-1]["reply"])
+            while message := self.ui.ask(
+                "Message your surgeon · /pivot <new direction> to preview a plan"
+            ):
+                if len(message) > 4000:
+                    self.ui.say("Use up to 4,000 characters per message.")
+                    continue
+                command, _, direction = message.partition(" ")
+                if menu_label(command) == "/pivot":
+                    if direction.strip():
+                        self.preview_pivot(state, engine, direction.strip())
+                    else:
+                        self.ui.say("Type /pivot followed by the direction you want to explore.")
+                    continue
+                self.ui.say(f"Asking {state['surgeon']['model']}…")
+                answer = engine.ask(
+                    "Discuss this surgery with the operator. Explain the recorded evidence and missing "
+                    "measurements. Reply as JSON with reply (text) and proposed_goal (null unless the "
+                    "operator requests a change of direction, then a self-contained revised goal). "
+                    "You are advising only. No edits or measurements have occurred through this chat.",
+                    dict(
+                        session=workflow.surgeon_context(state),
+                        planning_examples=state.get("training"),
+                        patient_baseline=workflow.matching_baseline(
+                            read(self.session / "baselines.json", []), state, state["goal"]
+                        ),
+                        investigations=investigation.evidence(workflow.matching_rounds(
+                            read(self.session / "investigations.json", []), state
+                        )),
+                        message=message,
+                    ),
+                )
+                if (
+                    not isinstance(answer, dict)
+                    or not isinstance(answer.get("reply"), str)
+                    or not answer["reply"].strip()
+                ):
+                    raise ValueError("The surgeon returned an empty or invalid reply.")
+                direction = answer.get("proposed_goal")
+                if direction is not None and not isinstance(direction, str):
+                    raise ValueError("The surgeon returned an invalid proposed goal.")
+                history.append(dict(message=message, reply=answer["reply"], proposed_goal=direction))
+                save(self.session / "session.json", state)
+                self.ui.say(answer["reply"])
+                if direction and direction.strip():
+                    self.ui.say("Proposed goal · " + direction)
+                    if (
+                        self.pick("Change direction?", ["Continue chat", "Preview revised plan"])
+                        == "Preview revised plan"
+                    ):
+                        self.preview_pivot(state, engine, direction)
+
+    def preview_pivot(self, state, engine, direction):
+        # A revised goal can require a live interview of its own.
+        with self.rental_scope(state):
+            self.review_pivot(state, engine, direction)
+
+    def review_pivot(self, state, engine, direction):
+        self.ui.say("Preparing a revised plan against the current checkpoint…")
+        proposal = workflow.propose(
+            self.session,
+            state,
+            engine,
+            credentials()["HF_TOKEN"],
+            choose_split=self.choose_planning_split,
+            revised_goal=direction,
+            baseline=self.patient_baseline,
+        )
+        self.ui.say(f"Revised goal · {direction}\nProposed remaining edits · {len(proposal['edits'])}")
+        self.ui.say(json.dumps(proposal, indent=2))
+        if (
+            self.pick("Replace the remaining plan?", ["Keep current plan", "Adopt revised plan"])
+            == "Adopt revised plan"
+        ):
+            workflow.save_plan(self.session, state, proposal, revised_goal=direction)
+            workflow.audit_report(self.session, state)
+            if self.worker:
+                baseline = workflow.matching_baseline(
+                    read(self.session / "baselines.json", []), state, direction
+                )
+                self.consult(state, baseline, credentials())
+            else:
+                self.ui.say("Revised plan saved. Use /run surgery when ready.")
+
+    def publish(self):
+        with self.locked_state() as state:
+            if not state["steps"]:
+                raise ValueError("No edited checkpoint to publish")
+            if (
+                self.ui.ask(
+                    f"Type UPLOAD to publish {len(state['steps'])} edits to private {state['output']}"
+                )
+                == "UPLOAD"
+            ):
+                token = credentials()["HF_TOKEN"]
+                hub.restore(state, token)
+                workflow.upload(self.session, state, token)
+                workflow.audit_report(self.session, state)
+                self.ui.say("Published revision " + state["published_revision"])
+
+    def evaluate(self, chat):
+        with self.locked_state() as state, self.rental_scope(state):
+            if not state["steps"]:
+                raise ValueError("Edit the patient before evaluating")
+            if state.get("lease"):
+                raise ValueError("Recover the existing rental first")
+            keys = credentials()
+            hub.restore(state, keys["HF_TOKEN"])
+            if chat:
+                remote = self.staged_worker(state, "evaluation", 15)
+                if remote is None:
+                    return
+                state["mode"] = "Patient chat"
+                save(self.session / "session.json", state)
+                with remote.conversation() as answer:
+                    while not self.ui.paused.is_set():
+                        msg = self.ui.ask("Patient message · Enter to finish")
+                        if not msg or self.ui.paused.is_set():
+                            break
+                        self.ui.say(answer(msg))
+            elif self.evaluate_staged(state) and self.follow_up(state):
+                self.consult(state, None, keys)
+
+    def evaluate_staged(self, state):
+        suite = workflow.cases(
+            Path(self.ui.ask("Path to held-out JSONL")).expanduser(),
+            state.get("training"),
+            baselines=read(self.session / "baselines.json", []),
+            investigations=read(self.session / "investigations.json", []),
+        )
+        original = {name: Path(path) for name, path in state["files"].items()}
+        size = sum(path.stat().st_size for path in original.values())
+        if self.worker is not None and "gpu_gb" in self.quote:
+            if (
+                self.quote["gpu_gb"] < size / cloud.GIB * 1.35 + 2
+                or self.quote["storage_gib"] < 35 + 2 * size / cloud.GIB
+            ):
+                self.ui.say(
+                    "This GPU cannot fit the paired evaluation. Use /evaluate patient for a new quote."
+                )
+                return False
+        remote = self.staged_worker(
+            state, "evaluation", max(3, len(suite)), 0 if self.original_staged else size
+        )
+        if remote is None:
+            return False
+        state["mode"] = "Patient evaluation"
+        save(self.session / "session.json", state)
+        if not self.original_staged:
+            remote.stage(original, "original")
+            self.original_staged = True
+        prompts = [case["prompt"] for case in suite]
+        for side, folder in (("original", "original"), ("edited", "current")):
+            if self.ui.paused.is_set():
+                return False
+            for case, answer in zip(suite, remote.answers(folder, prompts, trace=True), strict=True):
+                case[side] = answer["answer"]
+                if answer.get("layer_rms"):
+                    case[side + "_layer_rms"] = answer["layer_rms"]
+        save(self.session / "evaluation.json", dict(cases=suite, **workflow.checkpoint_identity(state)))
+        if self.ui.paused.is_set():
+            return False
+        state["mode"] = "Surgeon review"
+        save(self.session / "session.json", state)
+        self.review(state)
+        return True
+
+    def follow_up(self, state):
+        """Keep the same GPU through review. Every new edit list needs fresh approval."""
+        while not self.ui.paused.is_set():
+            findings = read(self.session / "findings.json", {})["analysis"]
+            self.ui.say(
+                f"Surgeon review · {findings['evidence']}\n"
+                f"Generalization · {findings['generalization']}\n"
+                f"Capabilities · {findings['capabilities']}\nSafety · {findings['safety']}"
+            )
+            choices = [
+                "Save and shut down GPU",
+                "Discuss findings with surgeon",
+                "Evaluate on this GPU",
+                "Continue investigation",
+                "Request weight adjustments",
+            ]
+            decision = self.pick("Checkpoint review", choices)
+            if decision == "Save and shut down GPU":
+                return False
+            if decision == "Discuss findings with surgeon":
+                self.discuss_findings(state)
+            elif decision == "Evaluate on this GPU":
+                if not self.evaluate_staged(state):
+                    return False
+            elif decision == "Continue investigation":
+                self.request_more_evidence(state)
+                return True
+            elif decision == "Request weight adjustments":
+                proposal = workflow.propose(
+                    self.session,
+                    state,
+                    self.engine(state),
+                    credentials()["HF_TOKEN"],
+                    revised_goal=state["goal"],
+                )
+                state.setdefault("plan_revisions", []).append(
+                    dict(goal=state["goal"], plan=state["plan"], after_steps=len(state["steps"]))
+                )
+                workflow.save_plan(self.session, state, proposal)
+                return True
+        return False
+
+    def review(self, state):
+        workflow.grade(self.session, state, self.engine(state), pause=self.ui.paused.is_set)
+        if self.ui.paused.is_set():
+            self.ui.say("Saved grades. Use /grade evaluation to finish.")
+            return
+        workflow.findings(self.session, state, self.engine(state))
+        self.ui.say(f"Graded report · {self.session / 'report.md'}")
+
+    def dispatch(self, text):
+        cmd = menu_label(text).replace(" > ", " ").replace(" /", "/")
+        if cmd in {"/", "/help"}:
+            cmd = menu_label(self.pick("Commands", [entry for entry in MENU if entry != "/help"]))
+        if cmd == "/surgeon":
+            cmd = menu_label(
+                self.pick(
+                    "Surgeon",
+                    ["/subscriptions", "/surgeon model", "/chat with surgeon", "/investigate"],
+                )
+            )
+        elif cmd == "/settings":
+            cmd = menu_label(
+                self.pick(
+                    "Settings", ["/tool APIs", "/subscriptions", "/GPU budget", "/desktop shortcut"]
+                )
+            )
+        if cmd == "/start new surgery":
+            self.start()
+        elif cmd.startswith("/resume"):
+            self.resume()
+        elif cmd == "/run surgery":
+            self.run_surgery()
+        elif cmd in {"/investigate", "/surgeon/investigate"}:
+            if not self.session:
+                self.select_session()
+            self.run_surgery(investigation_only=True)
+        elif cmd in {"/chat with surgeon", "/surgeon/chat with surgeon"}:
+            self.chat_with_surgeon()
+        elif cmd in {"/subscriptions", "/surgeon/subscriptions", "/settings/subscriptions"}:
+            self.subscriptions()
+        elif cmd in {"/tool apis", "/settings/tool apis"}:
+            self.tool_apis()
+        elif cmd in {"/gpu budget", "/settings/gpu budget"}:
+            self.budget_settings()
+        elif cmd == "/surgeon model":
+            selected = self.choose_surgeon()
+            if self.session:
+                with lock(self.session):
+                    s = self.state()
+                    if not s["steps"] and not s["lease"]:
+                        s.update(surgeon=selected, status="New")
+                        s.pop("plan", None)
+                        save(self.session / "session.json", s)
+                    else:
+                        self.ui.say(
+                            "Saved surgeon preference for new sessions. This session retains its original surgeon."
+                        )
+        elif cmd == "/publish checkpoint":
+            self.publish()
+        elif cmd in ("/evaluate patient", "/chat with patient"):
+            self.evaluate(cmd == "/chat with patient")
+        elif cmd == "/grade evaluation":
+            with self.locked_state() as state:
+                self.review(state)
+        elif cmd == "/report":
+            with self.locked_state() as state:
+                stored = read(self.session / "findings.json", {})
+                if state["steps"] and stored.get("identity") != workflow.evidence_identity(
+                    self.session, state
+                ):
+                    workflow.findings(self.session, state, self.engine(state))
+                workflow.audit_report(self.session, state)
+                self.ui.say(str(self.session / "report.md"))
+        elif cmd == "/recover gpu":
+            with self.locked_state() as state:
+                client = cloud.Lambda(credentials()["LAMBDA_API_KEY"])
+                lease = state.get("lease")
+                if lease and not lease.get("id") and not client.named(lease["name"]):
+                    self.ui.say(
+                        "Lambda lists no active instance with the saved launch name " + lease["name"]
+                    )
+                    if (
+                        self.ui.ask(
+                            "After checking the Lambda dashboard, type CLEAR to clear this unresolved launch"
+                        )
+                        != "CLEAR"
+                    ):
+                        return
+                    if client.named(lease["name"]):
+                        raise ValueError("The instance has appeared. Run recovery again.")
+                    state.update(lease=None, gpu="Off")
+                    save(self.session / "session.json", state)
+                else:
+                    cloud.close_lease(self.session, state, client)
+                self.ui.say("No active rental recorded.")
+        elif cmd == "/setup":
+            self.setup()
+        elif cmd in {"/desktop shortcut", "/settings/desktop shortcut"}:
+            self.desktop_shortcut()
+        elif cmd == "/updates":
+            self.check_updates()
+        elif cmd == "/update engine":
+            from .engine_install import install
+
+            self.ui.say(str(install(HOME)))
+        else:
+            self.ui.say("Unknown command. Type / to browse commands.")
+
+    def check_updates(self, *, engine_only=False):
+        checks = [updates.engine_status]
+        if not engine_only:
+            checks.insert(0, lambda: updates.harness_update(apply=False))
+        for check in checks:
+            try:
+                self.ui.say(check())
+            except Exception as exc:
+                self.ui.say(f"Update check unavailable · {exc}")
+
+    def loop(self, startup=None):
+        self.ui.say(BLURB)
+        if startup:
+            self.ui.say(startup)
+        time.sleep(2)
+        self.ui.busy = True
+        try:
+            if not self.prefs.get("onboarded"):
+                self.setup()
+            self.offer_desktop_shortcut()
+        except (ValueError, OSError) as exc:
+            self.ui.say(str(exc))
+        finally:
+            self.ui.busy = False
+        self.ui.say("Start with /start new surgery or /resume surgery session.")
+        threading.Thread(target=self.check_updates, kwargs={"engine_only": bool(startup)}, daemon=True).start()
+        while True:
+            command = self.ui.commands.get()
+            if command.strip().lower() == "/quit":
+                self.ui.stop()
+                return
+            if self.ui.closing.is_set():
+                self.ui.stop()
+                return
+            self.ui.busy = True
+            self.ui.paused.clear()
+            try:
+                self.dispatch(command)
+            except InputCancelled:
+                self.ui.say("Cancelled.")
+            except Exception as exc:
+                self.ui.say(f"{type(exc).__name__} · {exc}")
+                if self.session and self.state().get("lease"):
+                    self.ui.say("A rental may still be active. Use /recover GPU.")
+            finally:
+                self.ui.busy = False
+                self.ui.app.invalidate()
+
+
+def main(startup=None):
+    parser = argparse.ArgumentParser(description=BLURB)
+    parser.add_argument(
+        "command", nargs="?", choices=["workbench", "demo", "login"], default="workbench"
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+    HOME.mkdir(mode=0o700, exist_ok=True)
+    if args.command == "demo":
+        from .demo import run
+
+        print(run())
+    elif args.command == "login":
+        surgeon.login()
+    elif not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.error("The workbench needs an interactive terminal. Use 'demo' for a noninteractive run.")
+    else:
+        ui = Terminal()
+        workbench = Workbench(ui)
+        worker = threading.Thread(target=workbench.loop, args=(startup,))
+        worker.start()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: ui.shutdown())
+        try:
+            ui.app.run()
+        finally:
+            ui.shutdown()
+            worker.join()

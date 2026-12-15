@@ -1,0 +1,148 @@
+"""Read-only paired measurements in the patient container."""
+
+import json
+import sys
+from contextlib import ExitStack, contextmanager
+
+import torch
+
+if __package__:
+    from . import patient, weights
+else:
+    import patient
+    import weights
+
+
+def projections(model):
+    """Inputs to output projections are concatenated heads or post-activation MLP units."""
+    heads = getattr(model.config, "num_attention_heads", None)
+    for name, module in model.named_modules():
+        if name.endswith((".self_attn.o_proj", ".attn.c_proj")) and heads:
+            yield name, module, "head"
+        elif name.endswith((".mlp.down_proj", ".mlp.c_proj")):
+            yield name, module, "neuron"
+
+
+def trace_prompt(model, batch):
+    activations = {}
+
+    def capture(name):
+        def record(module, inputs):
+            activations[name] = inputs[0][0, -1].detach().clone().float()
+
+        return record
+
+    with ExitStack() as stack:
+        for name, module, _ in projections(model):
+            stack.callback(module.register_forward_pre_hook(capture(name)).remove)
+        out = model(**batch, output_hidden_states=True, use_cache=False)
+    rms = torch.stack([h[0, -1].float().square().mean().sqrt() for h in out.hidden_states])
+    return activations, rms.tolist()
+
+
+def contrasts(model, left, right):
+    # Compare components at the final prompt token, before any answer was generated.
+    best = {}
+    for name, module, kind in projections(model):
+        if name not in left or name not in right:
+            continue
+        width = 1
+        if kind == "head":
+            width, remainder = divmod(left[name].numel(), model.config.num_attention_heads)
+            if remainder or not width:
+                continue
+        diff = (left[name] - right[name]).reshape(-1, width)
+        score, index = diff.square().mean(dim=1).sqrt().max(dim=0)
+        delta = score.item()
+        if kind in best and delta <= best[kind]["rms_difference"]:
+            continue
+        best[kind] = {
+            "kind": kind,
+            "projection": name,
+            "index": index.item(),
+            "width": width,
+            "weight_input_axis": 1 if isinstance(module, torch.nn.Linear) else 0,
+            "rms_difference": delta,
+        }
+    return list(best.values())
+
+
+@contextmanager
+def ablate(model, candidate):
+    name = candidate["projection"]
+    module = dict(model.named_modules())[name]
+    width = candidate["width"]
+    start = candidate["index"] * width
+
+    def mask(module, inputs):
+        values = inputs[0].clone()
+        if start < 0 or width < 1 or start + width > values.shape[-1]:
+            raise ValueError("Activation range exceeds projection width")
+        values[..., start : start + width] = 0
+        return (values, *inputs[1:])
+
+    hook = module.register_forward_pre_hook(mask)
+    try:
+        yield
+    finally:
+        hook.remove()
+
+
+@contextmanager
+def trial_weight(model, edit):
+    # Only the loaded parameter changes. The checkpoint is mounted read-only.
+    name = edit["tensor"]
+    parameter = dict(model.named_parameters(remove_duplicate=False)).get(name)
+    if parameter is None or not parameter.is_contiguous():
+        raise ValueError(f"No contiguous parameter for {name}")
+    weights.validate(edit, {name: {"shape": parameter.shape}})
+    target = parameter.detach().view(-1).narrow(0, edit["start"], edit["count"])
+    original = target.clone()
+    changed = weights.transform(original.double(), edit).to(target.dtype)
+    if not torch.isfinite(changed).all():
+        raise ValueError("Experimental edit overflows the patient dtype")
+    try:
+        target.copy_(changed)
+        yield int((target != original).sum().item())
+    finally:
+        target.copy_(original)
+        if not torch.equal(target, original):
+            raise RuntimeError("Failed to restore the experimental parameter")
+
+
+@torch.inference_mode()
+def measure(tokenizer, model, prompts, experiment):
+    batches = [patient.prepare_input(tokenizer, model, prompt, 2048)[0] for prompt in prompts]
+    result = {}
+    with ExitStack() as stack:
+        if experiment:
+            before = [
+                model(**batch, use_cache=False).logits[0, -1].float().clone() for batch in batches
+            ]
+            if "ablate" in experiment:
+                stack.enter_context(ablate(model, experiment["ablate"]))
+            else:
+                changed = stack.enter_context(trial_weight(model, experiment["edit"]))
+                result["changed_weights"] = changed
+            result["max_abs_logit_delta"] = [
+                (model(**batch, use_cache=False).logits[0, -1].float() - prior).abs().max().item()
+                for batch, prior in zip(batches, before, strict=True)
+            ]
+        else:
+            traces = [trace_prompt(model, batch) for batch in batches]
+            result["layer_rms"] = [rms for _, rms in traces]
+            result["candidates"] = contrasts(model, traces[0][0], traces[1][0])
+        result["answers"] = [patient.generate(tokenizer, model, prompt) for prompt in prompts]
+    return result
+
+
+if __name__ == "__main__":
+    tok, net = patient.load("/patient", "cuda")
+    for line in sys.stdin:
+        task = json.loads(line)
+        try:
+            response = measure(tok, net, task["prompts"], task["experiment"])
+        except (ValueError, RuntimeError) as error:
+            print(json.dumps({"error": str(error)[:500]}), flush=True)
+            break
+        print(json.dumps(response, allow_nan=False), flush=True)

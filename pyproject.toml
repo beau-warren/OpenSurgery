@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opensurgery-workbench"
+version = "0.1.0"
+description = "A terminal workbench for auditable direct edits to open model weights"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24,<3", "ml_dtypes>=0.5,<1", "huggingface_hub>=0.34,<2", "safetensors>=0.5,<1", "prompt_toolkit>=3.0.48,<4"]
+
+[project.scripts]
+opensurgery = "opensurgery.__main__:main"
+
+[tool.setuptools]
+packages = ["opensurgery"]
+
+[tool.setuptools.package-data]
+opensurgery = ["Dockerfile.patient"]

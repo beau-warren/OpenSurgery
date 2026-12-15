@@ -1,0 +1,619 @@
+"""Rental quotes, durable lease identity and the SSH transport on dedicated instances."""
+
+import contextlib
+import ipaddress
+import json
+import math
+import re
+import shlex
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
+
+from .storage import safe_name, save
+
+PACKAGE = Path(__file__).parent.resolve()
+BASE = "https://cloud.lambda.com/api/v1/"
+GIB = 1024**3
+UPLOAD_INTERVAL = 30
+DEFAULT_GPU_BUDGET = 5.00
+
+
+def budget_usd(value):
+    try:
+        amount = float(value)
+    except (ValueError, TypeError):
+        amount = 0
+    if (
+        isinstance(value, bool)
+        or not math.isfinite(amount)
+        or amount <= 0
+        or round(amount, 2) != amount
+    ):
+        raise ValueError("Enter a positive GPU budget in USD with at most two decimal places.")
+    return amount
+
+
+def rental_cost(lease):
+    elapsed = max(0, time.time() - lease["started_at"])
+    return elapsed, elapsed * lease["hourly_usd"] / 3600
+
+
+def meter(lease):
+    elapsed, cost = rental_cost(lease)
+    hours, remainder = divmod(int(elapsed), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return (
+        f"${lease['hourly_usd']:.2f}/h · {hours:02d}:{minutes:02d}:{seconds:02d} · "
+        f"est. ${cost:.3f} / ${lease['budget_usd']:.2f}"
+    )
+
+
+class Lambda:
+    def __init__(self, key):
+        if not key:
+            raise ValueError("Configure a Lambda API key")
+        self.key = key
+
+    def request(self, route, payload=None):
+        req = urllib.request.Request(
+            BASE + route,
+            headers={
+                "Authorization": "Bearer " + self.key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "OpenSurgery/0.1",
+            },
+            data=json.dumps(payload).encode() if payload is not None else None,
+        )
+        with urllib.request.urlopen(req, timeout=35) as res:
+            return json.load(res)
+
+    def api(self, route, payload=None):
+        return self.request(route, payload)["data"]
+
+    def offers(self):
+        return self.api("instance-types")
+
+    def launch(self, quote, name, key):
+        result = self.api(
+            "instance-operations/launch",
+            {
+                "instance_type_name": quote["instance"],
+                "region_name": quote["region"],
+                "ssh_key_names": [key],
+                "name": name,
+                "quantity": 1,
+            },
+        )
+        return result["instance_ids"][0]
+
+    def terminate(self, ident):
+        self.api("instance-operations/terminate", {"instance_ids": [ident]})
+
+    def lookup(self, ident):
+        try:
+            return self.api("instances/" + ident)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            return {"status": "terminated"}
+
+    def named(self, name):
+        route = "instances"
+        matches = []
+        seen = set()
+        while True:
+            page = self.request(route)
+            matches.extend(
+                i for i in page["data"] if i.get("name") == name and i["status"] != "terminated"
+            )
+            token = page.get("page_token")
+            if not token:
+                return matches
+            if token in seen:
+                raise ValueError("Lambda returned an inconsistent instance listing. Retry recovery.")
+            seen.add(token)
+            route = "instances?" + urllib.parse.urlencode({"page_token": token})
+
+
+def quotes(offers, files, mode, *, edits=(), minutes=15, transfer_mib_s=15):
+    if not (0 < minutes <= 1440 and 0 < transfer_mib_s <= 10000):
+        raise ValueError("Runtime and transfer speed must be positive and finite")
+    size = sum(p.stat().st_size for p in files.values())
+    # Inference holds the model plus caches on one GPU. Edits stream bounded blocks.
+    inference = mode in ("evaluation", "baseline", "investigation")
+    required = max(4, math.ceil(size / GIB * 1.35 + 2)) if inference else 4
+    changed = sum(files[shard].stat().st_size for shard in edits)
+    staged_bytes = size if mode in ("baseline", "investigation") else 2 * size
+    transferred = staged_bytes + (changed if mode == "surgery" else 0)
+    total_minutes = 8 + minutes + transferred / (transfer_mib_s * 1024**2 * 60)
+    rows = []
+    known = {"a10": 24, "a100": 40, "a6000": 48, "h100": 80, "gh200": 96, "h200": 141, "b200": 180}
+    for name, offer in offers.items():
+        t = offer["instance_type"]
+        if t["specs"]["gpus"] != 1 or t.get("architecture", "x86_64") != "x86_64":
+            continue
+        desc = t.get("gpu_description", "") + " " + t["description"] + " " + name
+        match = re.search(r"(\d+)\s*Gi?B", desc, re.I)
+        gpu = (
+            int(match[1])
+            if match
+            else next((known[k] for k in name.lower().split("_") if k in known), 0)
+        )
+        if gpu < required or t["specs"]["storage_gib"] < 35 + staged_bytes / GIB:
+            continue
+        rate = t["price_cents_per_hour"] / 100
+        if not math.isfinite(rate) or rate <= 0:
+            continue
+        for region in offer["regions_with_capacity_available"]:
+            rows.append(
+                dict(
+                    instance=name,
+                    region=region["name"],
+                    gpu_gb=gpu,
+                    storage_gib=t["specs"]["storage_gib"],
+                    hourly_usd=rate,
+                    minutes=round(total_minutes, 2),
+                    total_usd=round(rate * total_minutes / 60, 4),
+                    transfer_mib_s=transfer_mib_s,
+                    workload_minutes=minutes,
+                    startup_minutes=8,
+                    mode=mode,
+                    timestamp=time.time(),
+                )
+            )
+    return sorted(rows, key=lambda row: (row["total_usd"], -row["gpu_gb"], row["region"]))
+
+
+def close_lease(session, state, cloud, timeout=180):
+    lease = state.get("lease")
+    if not lease:
+        return
+    ident = lease.get("id")
+    if not ident:
+        found = cloud.named(lease["name"])
+        if len(found) != 1:
+            raise ValueError(
+                f"Launch outcome uncertain. Check Lambda for {lease['name']} and reconcile the rental."
+            )
+        ident = lease["id"] = found[0]["id"]
+    state["gpu"] = "Terminating"
+    save(session / "session.json", state)
+    status = cloud.lookup(ident)["status"]
+    if status not in ("terminating", "terminated"):
+        cloud.terminate(ident)
+    deadline = time.monotonic() + timeout
+    while cloud.lookup(ident)["status"] != "terminated":
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Termination unconfirmed. Recover instance {ident} from the session.")
+        time.sleep(3)
+    if "started_at" in lease:
+        elapsed, cost = rental_cost(lease)
+        state.setdefault("rental_history", []).append(
+            {**lease, "seconds": round(elapsed, 2), "estimated_usd": round(cost, 4)}
+        )
+    state["lease"], state["gpu"] = None, "Off"
+    save(session / "session.json", state)
+
+
+@contextlib.contextmanager
+def rental(session, state, cloud, quote, ssh_name, *, on_limit=None):
+    if state.get("lease"):
+        raise ValueError("Recover the prior rental before launching")
+    if time.time() - quote["timestamp"] > 300:
+        raise ValueError("Refresh the expired quote before approval")
+    name = "opensurgery-" + uuid.uuid4().hex[:20]
+    budget = budget_usd(quote.get("budget_usd"))
+    rate, estimate = quote.get("hourly_usd"), quote.get("total_usd")
+    if (
+        type(rate) not in (float, int)
+        or not math.isfinite(rate)
+        or rate <= 0
+        or type(estimate) not in (float, int)
+        or not 0 < estimate <= budget
+    ):
+        raise ValueError("The rental estimate exceeds the approved GPU budget or has an invalid rate.")
+    lease = {"name": name, "started_at": time.time(), "hourly_usd": rate, "budget_usd": budget}
+    budget_deadline = time.monotonic() + 3600 * budget / rate
+    timer = None
+    state.update(lease=lease, gpu="Booting")
+    save(session / "session.json", state)
+    try:
+        try:
+            ident = cloud.launch(quote, name, ssh_name)
+        except urllib.error.HTTPError as error:
+            if error.code in (400, 401, 403, 404, 422, 429):
+                state.update(lease=None, gpu="Off")
+                save(session / "session.json", state)
+            raise
+        state["lease"]["id"] = ident
+        save(session / "session.json", state)
+        expired = threading.Event()
+
+        # Surgeon requests, transfers and generation can block the main thread.
+        def expire():
+            expired.set()
+            try:
+                if on_limit:
+                    on_limit()
+            finally:
+                try:
+                    cloud.terminate(ident)
+                except (OSError, RuntimeError, ValueError):
+                    # close_lease below confirms termination or leaves recovery information.
+                    pass
+
+        delay = min(threading.TIMEOUT_MAX, max(0, budget_deadline - time.monotonic()))
+        watchdog = threading.Timer(delay, expire)
+        watchdog.daemon = True
+        watchdog.start()
+        timer = watchdog
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            if expired.is_set():
+                raise TimeoutError("GPU budget reached during startup")
+            record = cloud.lookup(ident)
+            if record["status"] == "active" and record.get("ip"):
+                break
+            if record["status"] in ("unhealthy", "terminated", "terminating"):
+                raise ValueError("Instance failed during boot")
+            time.sleep(4)
+        else:
+            raise TimeoutError("Lambda boot timed out")
+        if expired.is_set():
+            raise TimeoutError("GPU budget reached during startup")
+        state["gpu"] = "Running"
+        save(session / "session.json", state)
+        yield record
+    finally:
+        if timer:
+            timer.cancel()
+            timer.join()
+        close_lease(session, state, cloud)
+
+
+def final_answer(text):
+    """Extract the final response from a patient reply, including older Qwen runs."""
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if text.startswith("<think>"):
+        text = text.partition("</think>")[2].strip()
+    return text
+
+
+def checked_answer(result):
+    if not isinstance(result, dict):
+        raise ValueError("Patient returned an invalid response")
+    if result.get("finish_reason") == "length":
+        count = result.get("generated_tokens")
+        limit = f"{count}-token limit" if count else "output limit"
+        raise ValueError(f"Patient reached the {limit} before finishing. Try a more focused question.")
+    answer = final_answer(result.get("answer"))
+    if result.get("finish_reason") != "stop" or not answer:
+        raise ValueError("Patient stopped without a complete final answer.")
+    return answer
+
+
+def checked_comparison(result, experiment):
+    """Only complete, replayable comparison records can be saved for resume."""
+    if not isinstance(result, dict):
+        raise ValueError("Patient returned an invalid comparison")
+    if result.get("error"):
+        raise ValueError(f"Patient experiment failed · {result['error']}")
+    replies = result.get("answers")
+    if not isinstance(replies, list) or len(replies) != 2:
+        raise ValueError("Patient returned an incomplete comparison")
+    answers = [checked_answer(reply) for reply in replies]
+
+    def magnitude(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    if experiment:
+        delta = result.get("max_abs_logit_delta")
+        if not isinstance(delta, list) or len(delta) != 2 or not all(map(magnitude, delta)):
+            raise ValueError("Missing or invalid next-token measurements")
+        row = {"answers": answers, "max_abs_logit_delta": delta}
+        if "edit" in experiment:
+            changed = result.get("changed_weights")
+            if type(changed) is not int or not 0 <= changed <= experiment["edit"]["count"]:
+                raise ValueError("Invalid temporary weight change count")
+            row["changed_weights"] = changed
+        return row
+
+    traces = result.get("layer_rms")
+    if (
+        not isinstance(traces, list)
+        or len(traces) != 2
+        or not all(isinstance(t, list) and t and all(map(magnitude, t)) for t in traces)
+        or len(traces[0]) != len(traces[1])
+    ):
+        raise ValueError("Missing or invalid paired activation traces")
+    candidates = result.get("candidates")
+    if not isinstance(candidates, list):
+        raise ValueError("Missing activation candidates")
+    kinds = ["head", "neuron"]
+    for c in candidates:
+        if (
+            not isinstance(c, dict)
+            or c.get("kind") not in kinds
+            or not isinstance(c.get("projection"), str)
+            or not c["projection"]
+            or type(c.get("index")) is not int
+            or c["index"] < 0
+            or type(c.get("width")) is not int
+            or c["width"] < 1
+            or not magnitude(c.get("rms_difference"))
+        ):
+            raise ValueError("Invalid activation candidate")
+        kinds.remove(c["kind"])
+    return {"answers": answers, "layer_rms": traces, "candidates": candidates}
+
+
+class Remote:
+    def __init__(self, record, session, identity, *, on_upload=None):
+        ip = ipaddress.ip_address(record["ip"])
+        if ip.version != 4:
+            raise ValueError("This worker transport requires an IPv4 instance")
+        self.host = f"ubuntu@{ip}"
+        self.opts = [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ConnectTimeout=12",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "UserKnownHostsFile=" + str(session / ("known_hosts-" + record["id"])),
+            "-i",
+            str(identity),
+        ]
+        self.root = "/home/ubuntu/opensurgery"
+        self.timeout = 1800
+        self.docker = ["docker"]
+        self.on_upload = on_upload
+
+    def run(self, args, data=None, timeout=None):
+        result = subprocess.run(
+            ["ssh", *self.opts, self.host, shlex.join([str(a) for a in args])],
+            input=data,
+            text=True,
+            capture_output=True,
+            timeout=timeout or self.timeout,
+        )
+        if result.returncode:
+            command = args[2:] if args[:2] == ["sudo", "-n"] else args
+            label = " ".join(command[:2]) if command[0] == "docker" else command[0]
+            raise RuntimeError(f"Remote {label} failed ({result.returncode}): " + result.stderr[-600:])
+        return result.stdout
+
+    def copy(self, path, name, *, receive=False):
+        if not all(safe_name(part) for part in name.split("/")):
+            raise ValueError("Invalid transfer name")
+        remote = self.host + ":" + self.root + "/" + name
+        pair = [remote, str(path)] if receive else [str(path), remote]
+        subprocess.run(["scp", "-q", *self.opts, *pair], check=True, timeout=self.timeout)
+
+    def prepare(self):
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                self.run(
+                    [
+                        "mkdir",
+                        "-p",
+                        self.root + "/build",
+                        self.root + "/current",
+                        self.root + "/original",
+                    ]
+                )
+                break
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(3)
+        self.docker = self.docker_command()
+        for file in ("Dockerfile.patient", "patient.py", "weights.py", "probes.py"):
+            self.copy(PACKAGE / file, "build/" + file)
+        self.run(
+            [
+                *self.docker,
+                "build",
+                "-t",
+                "opensurgery-worker",
+                "-f",
+                self.root + "/build/Dockerfile.patient",
+                self.root + "/build",
+            ]
+        )
+
+    def docker_command(self):
+        probe = ["info", "--format", "{{.ServerVersion}}"]
+        try:
+            self.run(["docker", *probe], timeout=30)
+            return ["docker"]
+        except RuntimeError as error:
+            message = str(error).casefold()
+            socket_error = "docker.sock" in message or "docker daemon socket" in message
+            if "permission denied" not in message or not socket_error:
+                raise
+        # Some Lambda images restrict the daemon socket to the docker group.
+        docker = ["sudo", "-n", "docker"]
+        self.run([*docker, *probe], timeout=30)
+        return docker
+
+    def _upload_files(self, files, folder):
+        sizes = {name: path.stat().st_size for name, path in files.items()}
+        total = sum(sizes.values())
+        completed = 0
+        next_update = time.monotonic() + UPLOAD_INTERVAL
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for name, path in files.items():
+                target = folder + "/" + name
+                transfer = pool.submit(self.copy, path, target)
+                while not wait([transfer], timeout=max(0, next_update - time.monotonic())).done:
+                    next_update += UPLOAD_INTERVAL
+                    # SCP writes directly to the destination. Count the in-flight shard too.
+                    try:
+                        size = self.run(
+                            ["stat", "-c", "%s", self.root + "/" + target], data="", timeout=8
+                        )
+                        partial = min(sizes[name], max(0, int(size)))
+                    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                        # A missed progress sample must not interrupt the transfer.
+                        continue
+                    percent = (completed + partial) * 100 // max(1, total)
+                    self.on_upload(min(99, percent))
+                transfer.result()
+                completed += sizes[name]
+
+    def stage(self, files, folder="current"):
+        try:
+            if self.on_upload:
+                self.on_upload(0)
+                self._upload_files(files, folder)
+                self.on_upload(100)
+            else:
+                for name, path in files.items():
+                    self.copy(path, folder + "/" + name)
+            self.run(["chmod", "-R", "u+rwX,go+rX", self.root + "/" + folder])
+        finally:
+            if self.on_upload:
+                self.on_upload(None)
+
+    def container(self, folder, script, write=False):
+        mount = self.root + "/" + folder + ":/patient:" + ("rw" if write else "ro")
+        args = [
+            *self.docker,
+            "run",
+            "--rm",
+            "-i",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=128",
+            "--tmpfs=/tmp:rw,noexec,nosuid,size=256m",
+            "--gpus=all",
+            "--mount",
+            "type=tmpfs,destination=/run",
+            "-v",
+            mount,
+        ]
+        if write:
+            args += ["--user", self.run(["id", "-u"]).strip() + ":" + self.run(["id", "-g"]).strip()]
+        else:
+            args += ["--user", "65534:65534"]
+        return args + ["--entrypoint", "python", "opensurgery-worker", "/opt/opensurgery/" + script]
+
+    def edit(self, shard, edit, destination):
+        result = self.run(
+            self.container("current", "weights.py", write=True),
+            json.dumps({"file": "/patient/" + shard, "edit": edit}),
+        )
+        self.copy(destination, "current/" + shard, receive=True)
+        return json.loads(result)
+
+    @contextlib.contextmanager
+    def _patient_stream(self, script, timeout):
+        import select
+
+        args = self.container("current", script)
+        with subprocess.Popen(
+            ["ssh", *self.opts, self.host, shlex.join(args)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ) as proc:
+            def request(payload):
+                proc.stdin.write(json.dumps(payload, allow_nan=False) + "\n")
+                proc.stdin.flush()
+                if not select.select([proc.stdout], [], [], timeout)[0]:
+                    raise TimeoutError("Patient inference timed out")
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("Isolated patient process exited")
+                return json.loads(line)
+
+            try:
+                yield request
+            finally:
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    @contextlib.contextmanager
+    def conversation(self, *, remember_history=True):
+        history = []
+        with self._patient_stream("patient.py", 180) as request:
+            def ask(prompt):
+                reply = checked_answer(request({"prompt": prompt, "history": history}))
+                if remember_history:
+                    history.extend(
+                        [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}]
+                    )
+                    del history[:-12]
+                return reply
+
+            yield ask
+
+    @contextlib.contextmanager
+    def investigation(self):
+        with self._patient_stream("probes.py", 360) as request:
+            def measure(prompts, experiment):
+                result = request({"prompts": prompts, "experiment": experiment})
+                return checked_comparison(result, experiment)
+
+            yield measure
+
+    def answers(self, folder, prompts, trace=False):
+        result = self.run(
+            self.container(folder, "patient.py"),
+            "".join(
+                json.dumps({"prompt": p, "trace": trace and i == 0}) + "\n"
+                for i, p in enumerate(prompts)
+            ),
+        )
+        answers = [json.loads(line) for line in result.splitlines()]
+        if len(answers) != len(prompts):
+            raise ValueError("Patient returned an incomplete batch")
+        for result in answers:
+            result["answer"] = checked_answer(result)
+        return answers
+
+
+def ssh_identity(cloud, home):
+    folder = home / "ssh"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = folder / "worker"
+    if not key.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    public = key.with_suffix(".pub").read_text().split()
+    import hashlib
+
+    name = "opensurgery-" + hashlib.sha256(public[1].encode()).hexdigest()[:16]
+    registered = cloud.api("ssh-keys")
+    existing = next((k for k in registered if k["name"] == name), None)
+    if not existing:
+        cloud.api("ssh-keys", {"name": name, "public_key": " ".join(public[:2])})
+    elif existing.get("public_key", "").split()[:2] != public[:2]:
+        raise ValueError("The registered Lambda SSH key differs from the local key")
+    return name, key

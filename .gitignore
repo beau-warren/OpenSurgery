@@ -1,0 +1,18 @@
+# The deployment tree only contains the harness and its installation material.
+# Local credentials, models, sessions, notes and developer tools stay out of Git.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/pyproject.toml
+!/opensurgery.sh
+!/assets/
+/assets/*
+!/assets/opensurgery.png
+!/examples/
+/examples/*
+!/examples/heldout.jsonl
+!/opensurgery/
+/opensurgery/*
+!/opensurgery/*.py
+!/opensurgery/Dockerfile.patient
