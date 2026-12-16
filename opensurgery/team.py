@@ -6,9 +6,42 @@ both the lead's activity items and individual subagent turn notifications.
 
 import asyncio
 import json
+import re
 
 DEFAULT_REVIEWERS = 4
 MAX_REVIEWERS = 50
+
+
+class ReviewError(ValueError):
+    """A local diagnostic safe to display and save, never a raw provider response."""
+
+    def __init__(self, message, *, retry=False, busy=False):
+        super().__init__(message)
+        self.retry = retry
+        self.busy = busy
+
+
+def review_error(error, fallback):
+    # RPC errors and failed turns can contain nested HTTP / engine errors, including
+    # request text. Only return known categories, even for unrecognized payloads.
+    detail = json.dumps(error).lower()
+    if re.search(
+        r"\b40[13]\b|unauthorized|forbidden|authentication|not signed in|invalid_api_key", detail
+    ):
+        return ReviewError("Access denied. Check /surgeon subscriptions and model access.")
+    if re.search(r"usage.?limit|insufficient_quota|quota exceeded", detail):
+        return ReviewError("Subscription usage limit reached. Check the account allowance.")
+    if re.search(r"\b413\b|context.?window|context.?length|input too long", detail):
+        return ReviewError("Request exceeds the model context limit.")
+    if re.search(r"\b429\b|rate.?limit|too many requests", detail):
+        return ReviewError("Provider rate limit reached.", retry=True, busy=True)
+    if re.search(r"\b(500|502|503|504|32001)\b|overload|serverbusy|server busy|capacity", detail):
+        return ReviewError("Provider or engine temporarily unavailable.", retry=True, busy=True)
+    if re.search(r"\b(400|404)\b|badrequest|invalid_request|model_not_found", detail):
+        return ReviewError("Invalid request. Check the surgeon model and request settings.")
+    if re.search(r"\b408\b|timeout|timed out|disconnect|connection|responsestream", detail):
+        return ReviewError("Provider connection interrupted or timed out.", retry=True)
+    return fallback
 
 
 def reviewer_limit(value):
@@ -74,13 +107,17 @@ async def exchange(process, cwd, model, prompt, notify):
     )
     subagents = None
     answer = None
+    failure = None
     async for line in process.stdout:
         event = json.loads(line)
         method = event.get("method")
         params = event.get("params", {})
         if "error" in event:
-            raise ValueError(
-                "Open Interpreter rejected the Ultra request. Check the engine and surgeon model."
+            raise review_error(
+                event["error"],
+                ReviewError(
+                    "Open Interpreter rejected the Ultra request. Check the engine and surgeon model."
+                ),
             )
         if method and "id" in event:
             # Never grant a tool, approval or interactive request from a subagent.
@@ -107,10 +144,10 @@ async def exchange(process, cwd, model, prompt, notify):
                 or result["sandbox"]["type"] != "readOnly"
                 or result["sandbox"].get("networkAccess")
             ):
-                raise ValueError("Open Interpreter could not start a private, read-only Ultra review.")
+                raise ReviewError("Open Interpreter could not start a private, read-only Ultra review.")
             thread = result["thread"]["id"]
             if not thread or subagents is not None:
-                raise ValueError("Open Interpreter returned an invalid or duplicate lead thread.")
+                raise ReviewError("Open Interpreter returned an invalid or duplicate lead thread.")
             subagents = Subagents(thread, notify)
             await send(
                 id=3,
@@ -125,15 +162,26 @@ async def exchange(process, cwd, model, prompt, notify):
             subagents.observe(method, params)
             if params.get("threadId") != subagents.lead:
                 continue
-            if method == "item/completed":
+            if method == "error" and not params.get("willRetry"):
+                failure = params.get("error")
+            elif method == "item/completed":
                 item = params["item"]
                 if item["type"] == "agentMessage" and item.get("phase") != "commentary":
                     answer = item["text"]
             elif method == "turn/completed":
-                if params["turn"]["status"] == "completed" and answer and answer.strip():
+                turn = params["turn"]
+                if turn["status"] == "completed" and answer and answer.strip():
                     return answer
+                if turn["status"] == "interrupted":
+                    raise ReviewError("Ultra request interrupted.")
+                failure = turn.get("error") or failure
                 break
-    raise ValueError("Ultra review ended without a final answer. Check the surgeon sign-in and model.")
+    raise review_error(
+        failure,
+        ReviewError(
+            "Ultra review ended without a final answer. Check the surgeon sign-in and model.", retry=True
+        ),
+    )
 
 
 async def review(args, cwd, env, model, prompt, notify, timeout):
@@ -157,8 +205,8 @@ async def review(args, cwd, env, model, prompt, notify, timeout):
         BrokenPipeError,
         ConnectionResetError,
     ):
-        raise ValueError(
-            "Ultra event stream interrupted. Check the Open Interpreter version and sign-in."
+        raise ReviewError(
+            "Ultra event stream interrupted. Check the Open Interpreter version and sign-in.", retry=True
         ) from None
     finally:
         if notify:

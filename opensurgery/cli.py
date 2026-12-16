@@ -102,7 +102,10 @@ class Workbench:
             counts = self.agents
             if self.specialists:
                 active, queued = self.specialists
-                agents.append(("ansibrightgreen", f"{active} specialists active · {queued} queued"))
+                if active:
+                    agents.append(("ansibrightgreen", f"{active} specialists active · {queued} queued"))
+                else:
+                    agents.append(("ansiyellow", f"Specialists waiting · {queued} queued"))
             elif counts is None:
                 agents.append(("", "Idle"))
             else:
@@ -133,7 +136,7 @@ class Workbench:
             self.ui.say(f"Ultra · the lead spawned {total} {label} during this request.")
 
     def update_specialists(self, active, queued):
-        self.specialists = (active, queued) if active else None
+        self.specialists = (active, queued) if active or queued else None
         self.ui.app.invalidate()
 
     def update_download(self, progress):
@@ -1106,6 +1109,7 @@ class Workbench:
 
     def research_rounds(self, state, engine, baseline, automatic, resources):
         path = self.session / "investigations.json"
+        adaptive = regions.SpecialistLimit()
         rounds = read(path, [])
         files = hub.current_files(state)
         catalog = weights.inspect(files)
@@ -1216,13 +1220,14 @@ class Workbench:
                         self.ui,
                         self.update_specialists,
                         lambda: save(path, rounds),
+                        adaptive,
                     )
                     if self.ui.paused.is_set():
                         return
                 state["mode"] = "Independent review"
                 save(self.session / "session.json", state)
                 regions.review(
-                    engine, current, self.ui, self.update_specialists, lambda: save(path, rounds)
+                    engine, current, self.ui, self.update_specialists, lambda: save(path, rounds), adaptive
                 )
                 state["mode"] = "Surgeon review"
                 save(self.session / "session.json", state)

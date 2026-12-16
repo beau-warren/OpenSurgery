@@ -56,7 +56,7 @@ def binary():
     path = HOME / "engine" / "interpreter"
     result = str(path) if path.is_file() else shutil.which("interpreter")
     if not result:
-        raise ValueError("Install Open Interpreter with python -m opensurgery.engine_install")
+        raise team.ReviewError("Install Open Interpreter with python -m opensurgery.engine_install")
     return result
 
 
@@ -254,7 +254,7 @@ class Surgeon:
         limit = self.reviewer_limit
         if specialist:
             if not limit:
-                raise ValueError("Specialists are disabled")
+                raise team.ReviewError("Specialists are disabled")
             # A separate ephemeral turn with no child agents or tools.
             limit = 0
         delegation = (
@@ -353,6 +353,8 @@ class Surgeon:
                     timeout=360,
                 )
             except (subprocess.TimeoutExpired, TimeoutError):
+                if specialist:
+                    raise team.ReviewError("Specialist timed out after six minutes.", retry=True) from None
                 raise ValueError(
                     "The surgeon did not answer within six minutes. Retry the request or "
                     "choose a faster setting in /surgeon mode after ending the rental."

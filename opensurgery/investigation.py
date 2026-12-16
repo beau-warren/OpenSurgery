@@ -882,7 +882,10 @@ def evidence(rounds, *, full_replies=False):
             {k:v for k,v in job.items() if k in ("id","layers","pair","hypothesis","skipped")}
             for job in latest.get("regions", [])
         ],
-        "independent_reviews": latest.get("panels", []),
+        "independent_reviews": [
+            {k: v for k, v in panel.items() if k != "failures"}
+            for panel in latest.get("panels", [])
+        ],
         "recent_weight_trials": [
             {
                 **t["experiment"],
