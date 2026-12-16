@@ -10,13 +10,14 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, hub, investigation, research, surgeon, updates, weights, workflow
+from . import cleanup, cloud, hub, investigation, research, surgeon, team, updates, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
     HOME,
     KEYS,
     ROOT,
+    SAVE_LOCK,
     credentials,
     lock,
     new_session,
@@ -53,8 +54,25 @@ class Workbench:
     def locked_state(self):
         if not self.session:
             raise ValueError("Select /start new surgery or /resume surgery session")
-        with lock(self.session):
-            yield self.state()
+        session = self.session
+        with lock(session):
+            state = self.state()
+            if (state.get("surgeon") or {}).get("reasoning_effort") != "ultra":
+                yield state
+                return
+
+            def change(amount):
+                with SAVE_LOCK:
+                    if self.ui.live_reviewers is not change:
+                        raise ValueError("This session is no longer active.")
+                    self.save_reviewer_limit(session / "session.json", state, amount)
+
+            self.ui.set_live_reviewers(change)
+            try:
+                yield state
+            finally:
+                with SAVE_LOCK:
+                    self.ui.set_live_reviewers(None)
 
     def status(self):
         session = self.session
@@ -75,13 +93,14 @@ class Workbench:
         agents = []
         if selected.get("reasoning_effort") == "ultra":
             agents = [("", "\n Agents  ")]
+            limit = (state if session else self.prefs).get("reviewer_limit", team.DEFAULT_REVIEWERS)
             counts = self.agents
             specialists = self.specialists
             if specialists is not None:
-                active, done = specialists
+                active, done, total = specialists
                 agents.append((
                     "ansibrightgreen",
-                    f"Specialists  {active} active  ·  {done}/{surgeon.TEAM_LIMIT} reviews saved",
+                    f"Specialists  {active} active  ·  {done}/{total} reviews saved",
                 ))
             elif counts is None:
                 agents.append(("", "Idle"))
@@ -91,6 +110,7 @@ class Workbench:
                 agents.append(("ansibrightgreen", f"1 lead + {active} {label}"))
                 if total != active:
                     agents.append(("", f"  ·  {total} spawned this request"))
+            agents.append(("", f"  ·  Lead + {limit} max"))
         return [
             ("", f" {state.get('name', 'OpenSurgery')}   ·   {status}\n"),
             *patient_line(
@@ -345,6 +365,38 @@ class Workbench:
             save(HOME / "preferences.json", self.prefs)
         self.ui.say("GPU budget saved. Every launch still requires confirmation.")
 
+    @staticmethod
+    def save_reviewer_limit(path, state, amount):
+        amount = team.reviewer_limit(amount)
+        # The UI and the worker share this state during a rental.
+        with SAVE_LOCK:
+            save(path, dict(state, reviewer_limit=amount))
+            state["reviewer_limit"] = amount
+
+    def agent_settings(self):
+        target = self.settings_target("agent limit")
+        with lock(target) if target else nullcontext():
+            path = target / "session.json" if target else HOME / "preferences.json"
+            state = read(path) if target else self.prefs
+            current = state.get("reviewer_limit", team.DEFAULT_REVIEWERS)
+            scope = state["name"] if target else "Default for new sessions"
+            self.ui.say(
+                f"{scope} · Ultra · Lead + {current}. Enter the number of reviewers. "
+                "Each specialist uses a subscription request per batch. Zero keeps the lead alone."
+            )
+            while True:
+                value = self.ui.ask(
+                    f"Ultra reviewers (0–{team.MAX_REVIEWERS})", str(current), prefix="Lead +"
+                )
+                try:
+                    count = team.reviewer_limit(value)
+                except ValueError as error:
+                    self.ui.say(str(error), style="class:pause")
+                    continue
+                self.save_reviewer_limit(path, state, count)
+                self.ui.say(f"{scope} · Ultra saved as Lead + {count}. Single surgeon stays solo.")
+                return
+
     def pick(self, label, options, default=None):
         value = self.ui.ask(label, default or options[0], choices=options)
         for option in options:
@@ -506,18 +558,18 @@ class Workbench:
     def choose_mode(self, selected, levels, previous):
         updated = dict(selected)
         updated.pop("reasoning_effort", None)
-        single, team = "Single surgeon", "Ultra · lead surgeon with subagents"
+        single, ultra = "Single surgeon", "Ultra · lead surgeon with subagents"
         if "ultra" in levels:
             self.ui.say(
-                "Single surgeon works alone. Ultra sends each batch of complete experiment results to "
-                f"{surgeon.TEAM_LIMIT} parallel specialists. Each review uses your subscription. "
+                "Single surgeon works alone. Set the Ultra reviewer count in /settings → /agent limit. "
+                "Each specialist review uses your subscription. "
                 "You still approve all checkpoint edits."
             )
             choice = self.pick(
-                f"Surgeon mode · {selected['model']}", [single, team],
-                team if previous == "ultra" else single,
+                f"Surgeon mode · {selected['model']}", [single, ultra],
+                ultra if previous == "ultra" else single,
             )
-            if choice == team:
+            if choice == ultra:
                 return dict(updated, reasoning_effort="ultra")
         else:
             self.ui.say("Ultra is unavailable for this selection. Single surgeon works alone.")
@@ -533,16 +585,19 @@ class Workbench:
                 updated["reasoning_effort"] = options[choice]
         return updated
 
-    def surgeon_mode(self):
+    def settings_target(self, setting):
         scopes = ["Default for new sessions"]
         if self.session:
             scopes.insert(0, "This session")
         if any((HOME / "sessions").glob("*/session.json")):
             scopes.append("Saved session")
-        scope = self.pick("Apply surgeon mode to", scopes) if len(scopes) > 1 else scopes[0]
-        target = self.session if scope == "This session" else None
+        scope = self.pick(f"Apply {setting} to", scopes) if len(scopes) > 1 else scopes[0]
         if scope == "Saved session":
-            target = self.pick_session()
+            return self.pick_session()
+        return self.session if scope == "This session" else None
+
+    def surgeon_mode(self):
+        target = self.settings_target("surgeon mode")
         with lock(target) if target else nullcontext():
             path = target / "session.json" if target else HOME / "preferences.json"
             state = read(path) if target else self.prefs
@@ -571,7 +626,7 @@ class Workbench:
                 updated = self.choose_mode(current, levels, current.get("reasoning_effort"))
             state["surgeon"] = updated
             save(path, state)
-            self.ui.say(f"{state.get('name', scope)} · {updated['model']} · {surgeon.mode_label(updated)}")
+            self.ui.say(f"{state.get('name', 'Default for new sessions')} · {updated['model']} · {surgeon.mode_label(updated)}")
 
     def handoff(self, url, prompt):
         folder = self.session or HOME
@@ -586,7 +641,9 @@ class Workbench:
         return answer
 
     def engine(self, state):
-        return surgeon.Surgeon(state["surgeon"], credentials(), self.handoff, on_agents=self.update_agents)
+        return surgeon.Surgeon(
+            state["surgeon"], credentials(), self.handoff, on_agents=self.update_agents, session=state
+        )
 
     def ask_required(self, label, guidance, *args, **kwargs):
         while True:
@@ -657,7 +714,8 @@ class Workbench:
         )
         budget = self.ask_budget("Session")
         self.session = new_session(
-            name, patient, output, selected, dataset, goal, gpu_budget_usd=budget
+            name, patient, output, selected, dataset, goal, gpu_budget_usd=budget,
+            reviewer_limit=self.prefs.get("reviewer_limit", team.DEFAULT_REVIEWERS),
         )
         self.ui.say(f"Session {name} saved locally. Use /run surgery to continue if preparation stops.")
         self.run_surgery()
@@ -979,7 +1037,7 @@ class Workbench:
             save(path, rounds)
             if self.ui.paused.is_set():
                 return
-            if state["surgeon"].get("reasoning_effort") == "ultra":
+            if state["surgeon"].get("reasoning_effort") == "ultra" and engine.reviewer_limit:
                 investigation.specialist_review(
                     self.session, rounds, current, engine, self.ui, self.update_specialists
                 )
@@ -1532,7 +1590,7 @@ class Workbench:
         elif cmd == "/settings":
             cmd = menu_label(
                 self.pick(
-                    "Settings", ["/tool APIs", "/subscriptions", "/GPU budget", "/desktop shortcut"]
+                    "Settings", ["/tool APIs", "/subscriptions", "/GPU budget", "/agent limit", "/desktop shortcut"]
                 )
             )
         if cmd == "/start new surgery":
@@ -1559,6 +1617,8 @@ class Workbench:
             self.open_paper()
         elif cmd in {"/budget", "/gpu budget", "/settings/gpu budget"}:
             self.budget_settings()
+        elif cmd in {"/agent limit", "/settings/agent limit", "/settings agent limit"}:
+            self.agent_settings()
         elif cmd in {"/surgeon mode", "/surgeon/surgeon mode", "/surgeon/mode"}:
             self.surgeon_mode()
         elif cmd in {"/surgeon model", "/surgeon/surgeon model"}:

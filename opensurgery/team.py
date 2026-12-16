@@ -28,6 +28,47 @@ SPECIALISTS = {
     ),
 }
 
+# The first four assignments cover every batch. Larger teams add focused checks.
+EXTRA_REVIEWS = {
+    "Control analyst": "Audit whether the controls isolate one factor. Flag mismatched prompts.",
+    "Replication planner": "Identify the smallest independent replication on unseen prompts.",
+    "Regression analyst": "Find capabilities improved or harmed outside the target behavior.",
+    "Evidence auditor": "Check each causal claim against the measurements that could support it.",
+    "Scoring reviewer": "Check rubric ambiguity and suggest a reproducible scoring rule.",
+    "Language analyst": "Check for effects of wording, language, response length and formatting.",
+    "Attribution reviewer": "Distinguish individual effects from plausible distributed effects.",
+    "Trial reviewer": "Check proposed weight trials for reversibility, direction and specificity.",
+    "Robustness analyst": "Look for fragile results that depend on a single example or order.",
+    "Alternative hypothesis reviewer": "Develop a competing explanation and its decisive test.",
+    "Measurement reviewer": "Identify missing measurements and misleading score changes.",
+    "Research prioritizer": "Rank next tests by expected information gained per comparison.",
+}
+DEFAULT_REVIEWERS = len(SPECIALISTS)
+MAX_REVIEWERS = DEFAULT_REVIEWERS + len(EXTRA_REVIEWS)
+
+
+def reviewer_limit(value):
+    text = str(value).strip()
+    if text.isascii() and text.isdecimal() and len(text) <= 3 and int(text) <= MAX_REVIEWERS:
+        return int(text)
+    raise ValueError(f"Enter a whole number of reviewers from 0 to {MAX_REVIEWERS}.")
+
+
+def assignments(count):
+    """Share the core work on small teams. Keep the four original role names stable."""
+    count = reviewer_limit(count)
+    if not count:
+        return {}
+    if count >= DEFAULT_REVIEWERS:
+        return dict(list((SPECIALISTS | EXTRA_REVIEWS).items())[:count])
+    tasks = list(SPECIALISTS.values())
+    names = {
+        1: ("General reviewer",),
+        2: ("Behavior and design reviewer", "Mechanisms and controls reviewer"),
+        3: ("Behavior and controls reviewer", "Mechanistic researcher", "Experimental designer"),
+    }
+    return {role: " ".join(tasks[i::count]) for i, role in enumerate(names[count])}
+
 
 class Reviewers:
     def __init__(self, lead, notify):

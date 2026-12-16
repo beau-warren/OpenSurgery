@@ -23,6 +23,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
+from . import team
 from .cloud import budget_usd
 from .menu import ChoiceMenu, menu_label
 
@@ -62,6 +63,7 @@ MENU = [
     "/history",
     "/delete session",
     "/budget",
+    "/agent limit",
     "/open research paper",
     "/updates",
     "/update engine",
@@ -134,15 +136,17 @@ class Terminal:
         self.scroll = 0
         self.copy_mode = False
         self.live_budget = None
-        self.budget_editor = None
-        self.budget_confirm = None
-        self.budget_visible = False
-        self.budget_error = ""
+        self.live_reviewers = None
+        self.limit_editor = None
+        self.limit_confirm = None
+        self.limit_visible = False
+        self.limit_error = ""
         self.answers = queue.Queue()
         self.commands = queue.Queue()
         self.guard = threading.Lock()
         self.mask = False
         self.question = ""
+        self.input_prefix = "›"
         self.confirming = False
         self.confirm_visible = False
         self.busy = False
@@ -159,7 +163,7 @@ class Terminal:
         self.buffer = Buffer(on_text_changed=self.filter_menu, multiline=False)
         keys = KeyBindings()
         menu_open = Condition(lambda: bool(self.menu.options) and not self.scroll)
-        editing_budget = Condition(lambda: self.budget_editor is not None)
+        editing_limit = Condition(lambda: self.limit_editor is not None)
         reading = Condition(lambda: bool(self.scroll))
 
         @keys.add("enter")
@@ -167,8 +171,11 @@ class Terminal:
             if self.scroll:
                 self.latest()
                 return
-            if self.budget_editor is not None:
-                self.submit_budget()
+            if self.editing == "/settings":
+                self.menu.choose(self.menu.index)
+                return
+            if self.limit_editor is not None:
+                self.submit_limit()
                 return
             # Only a fresh Enter after the banner is visible can approve a rental.
             if self.confirming and not self.buffer.text:
@@ -194,22 +201,22 @@ class Terminal:
         def previous_choice(event):
             self.menu.move(-1)
 
-        @keys.add("tab", filter=Condition(lambda: not self.waiting) & ~menu_open & ~editing_budget)
+        @keys.add("tab", filter=Condition(lambda: not self.waiting) & ~menu_open & ~editing_limit)
         def open_commands(event):
             self.buffer.text = "/"
             self.buffer.cursor_position = 1
 
         @keys.add(
             "escape",
-            filter=menu_open | editing_budget | reading | Condition(lambda: self.waiting),
+            filter=menu_open | editing_limit | reading | Condition(lambda: self.waiting),
             eager=True,
         )
         def cancel_menu(event):
             if self.scroll:
                 self.latest()
                 return
-            if self.budget_editor is not None:
-                self.close_budget()
+            if self.limit_editor is not None:
+                self.close_limit()
                 return
             self.clear_input()
             if self.waiting:
@@ -217,8 +224,8 @@ class Terminal:
 
         @keys.add("c-c")
         def interrupt(event):
-            if self.budget_editor is not None:
-                self.close_budget()
+            if self.limit_editor is not None:
+                self.close_limit()
             self.clear_input()
             if self.busy:
                 self.request_pause()
@@ -233,13 +240,13 @@ class Terminal:
 
         @keys.add("f2")
         def toggle_copy(event):
-            if self.budget_editor is None:
+            if self.limit_editor is None:
                 self.copy_mode = not self.copy_mode
 
         @keys.add("f3")
         def edit_budget(event):
             if self.live_budget and not self.mask:
-                self.open_budget()
+                self.open_limit("/budget")
             elif not self.busy and not self.waiting:
                 self.accept_input("/budget")
 
@@ -274,7 +281,7 @@ class Terminal:
             BufferControl(
                 self.buffer,
                 input_processors=[
-                    BeforeInput(" › "),
+                    BeforeInput(lambda: " Lead + " if self.editing == "/agent limit" else f" {self.input_prefix} "),
                     ConditionalProcessor(PasswordProcessor(), Condition(lambda: self.mask)),
                 ],
             ),
@@ -364,21 +371,36 @@ class Terminal:
             self.app.loop.call_soon_threadsafe(self.clear_input)
         return None
 
+    @property
+    def editing(self):
+        return self.limit_editor[0] if self.limit_editor else None
+
+    def live_commands(self):
+        if self.mask:
+            return ()
+        options = ("/budget",) if self.live_budget else ()
+        if self.live_reviewers:
+            options += ("/agent limit", "/settings")
+        return options
+
     def filter_menu(self, buffer):
-        if self.budget_editor is not None:
-            self.budget_confirm = None
-            self.budget_visible = False
-            self.budget_error = ""
+        if self.editing == "/settings":
+            options = [cmd for cmd in self.live_commands() if cmd != "/settings"]
+            self.menu.open(options, buffer.text)
+        elif self.limit_editor is not None:
+            self.limit_confirm = None
+            self.limit_visible = False
+            self.limit_error = ""
             self.menu.open(())
         elif self.waiting:
             choices, default, custom = self.prompt_choices
-            if choices and self.live_budget and buffer.text.startswith(("/", "\\")):
-                choices = (*choices, "/budget")
+            if choices and buffer.text.startswith(("/", "\\")):
+                choices = (*choices, *self.live_commands())
             self.menu.open(choices, buffer.text if choices else "", default, custom)
         elif buffer.text.lstrip().startswith(("/", "\\")):
             options = ("/pause & save checkpoint", "/quit") if self.busy else MENU
-            if self.busy and self.live_budget:
-                options += ("/budget",)
+            if self.busy:
+                options += self.live_commands()
             self.menu.open(options, buffer.text)
         else:
             self.menu.open(())
@@ -395,68 +417,105 @@ class Terminal:
 
     def accept_input(self, value):
         self.clear_input()
-        if self.live_budget and not self.mask and menu_label(value) == "/budget":
-            self.open_budget()
+        cmd = menu_label(value)
+        if cmd in self.live_commands():
+            self.open_limit(cmd)
+            return
+        if self.limit_editor is not None:
             return
         self.submit(value)
 
     def set_live_budget(self, control):
         self.live_budget = control
-        if control is None and self.app.loop:
-            self.app.loop.call_soon_threadsafe(self.close_budget)
+        self.refresh_limits()
 
-    def open_budget(self):
-        if self.budget_editor is None and self.live_budget and not self.paused.is_set():
-            self.latest()
-            self.copy_mode = False
-            self.budget_visible = False
-            self.budget_editor = (self.live_budget, self.buffer.document, self.menu.index)
-            self.clear_input()
+    def set_live_reviewers(self, control):
+        self.live_reviewers = control
+        self.refresh_limits()
 
-    def close_budget(self):
-        if self.budget_editor is None:
+    def refresh_limits(self):
+        def refresh():
+            if self.limit_editor and self.limit_editor[1] is not self.limit_control(self.editing):
+                self.close_limit()
+            elif self.limit_editor is None or self.editing == "/settings":
+                self.filter_menu(self.buffer)
+            self.app.invalidate()
+        if self.app.loop:
+            self.app.loop.call_soon_threadsafe(refresh)
+
+    def limit_control(self, command):
+        return self.live_budget if command == "/budget" else self.live_reviewers
+
+    def open_limit(self, command):
+        control = self.limit_control(command)
+        if self.editing not in (None, "/settings") or not control or self.paused.is_set():
             return
-        _, document, selected = self.budget_editor
-        self.budget_editor = self.budget_confirm = None
-        self.budget_error = ""
+        self.latest()
+        self.copy_mode = False
+        self.limit_visible = False
+        previous = self.limit_editor[2:] if self.limit_editor else (self.buffer.document, self.menu.index)
+        self.limit_editor = (command, control, *previous)
+        self.clear_input()
+        self.filter_menu(self.buffer)
+        self.app.invalidate()
+
+    def close_limit(self):
+        if self.limit_editor is None:
+            return
+        _, _, document, selected = self.limit_editor
+        self.limit_editor = self.limit_confirm = None
+        self.limit_error = ""
         self.buffer.reset(document=document)
         self.filter_menu(self.buffer)
         if selected < len(self.menu.matches):
             self.menu.index = selected
         self.app.invalidate()
 
-    def submit_budget(self):
-        control = self.budget_editor[0]
-        if control is not self.live_budget or self.paused.is_set():
-            self.close_budget()
+    def submit_limit(self):
+        command, control = self.limit_editor[:2]
+        if control is not self.limit_control(command) or self.paused.is_set():
+            self.close_limit()
             return
+        reviewers = command == "/agent limit"
         try:
-            amount = budget_usd(self.buffer.text)
-            if self.budget_confirm is None:
-                self.budget_confirm = amount
+            amount = team.reviewer_limit(self.buffer.text) if reviewers else budget_usd(self.buffer.text)
+            if self.limit_confirm is None:
+                self.limit_confirm = amount
                 return
-            if not self.budget_visible:
+            if not self.limit_visible:
                 return
-            control.change(amount)
+            if reviewers:
+                control(amount)
+            else:
+                control.change(amount)
         except (OSError, RuntimeError, ValueError) as error:
-            self.budget_confirm = None
-            self.budget_visible = False
-            self.budget_error = str(error)
+            self.limit_confirm = None
+            self.limit_visible = False
+            self.limit_error = str(error)
             return
-        self.close_budget()
-        self.say(f"Session GPU budget saved · ${amount:.2f} total per rental. Clock unchanged.")
+        self.close_limit()
+        if reviewers:
+            self.say(f"Lead + {amount} saved for this session. Applies to the next request or review batch.")
+        else:
+            self.say(f"Session GPU budget saved · ${amount:.2f} total per rental. Clock unchanged.")
 
     def input_hint(self):
         if self.copy_mode:
             return " Copy mode · Drag to select · Ctrl+Shift+C to copy · F2 restores mouse controls"
         if self.scroll:
             return f" {self.scroll} lines below · PgUp/PgDn or wheel · End latest · F2 copy"
-        if self.budget_editor is not None:
-            if self.budget_confirm is not None:
-                self.budget_visible = True
-                return f" Apply ${self.budget_confirm:.2f} total per rental to this session? Enter confirms · Esc cancels"
+        if self.limit_editor is not None:
+            if self.editing == "/settings":
+                return " Session settings · Type to filter  ↑↓ Enter Esc"
+            if self.limit_confirm is not None:
+                self.limit_visible = True
+                if self.editing == "/agent limit":
+                    return f" Apply Lead + {self.limit_confirm} from the next request? Enter confirms · Esc cancels"
+                return f" Apply ${self.limit_confirm:.2f} total per rental to this session? Enter confirms · Esc cancels"
+            if self.editing == "/agent limit":
+                return self.limit_error or f" Reviewers 0–{team.MAX_REVIEWERS} · Each uses your subscription · Enter to review · Esc cancels"
             return (
-                self.budget_error
+                self.limit_error
                 or " New total GPU budget in USD including spend · Enter to review · Esc cancels"
             )
         shortcut = " · F3 budget" if self.live_budget else ""
@@ -542,11 +601,13 @@ class Terminal:
             self.commands.put(val)
 
     def ask(
-        self, label, default="", secret=False, timeout=None, *, choices=(), custom=False, confirm=False
+        self, label, default="", secret=False, timeout=None, *, choices=(), custom=False,
+        confirm=False, prefix="›"
     ):
         while not self.answers.empty():
             self.answers.get_nowait()
         self.question = label + (f" [{default}]" if default and not choices else "")
+        self.input_prefix = prefix
         self.confirming = confirm
         self.mask = secret
         self.prompt_choices = (choices, default, custom)
@@ -572,6 +633,7 @@ class Terminal:
             self.confirming = self.confirm_visible = False
             self.prompt_choices = ((), "", False)
             self.question = ""
+            self.input_prefix = "›"
             self.refresh_prompt()
 
     def shutdown(self):

@@ -610,6 +610,12 @@ def review_batches(record):
         yield batch
 
 
+def review_complete(report):
+    # Early Ultra records always assigned the original four specialists.
+    roles = report.get("roles", team.SPECIALISTS)
+    return bool(roles) and all(role in report["reviews"] for role in roles)
+
+
 def specialist_review(session, rounds, current, engine, ui, progress):
     """Persist each specialist response before the lead assesses the round."""
     plan = current["proposal"]
@@ -626,6 +632,10 @@ def specialist_review(session, rounds, current, engine, ui, progress):
     for number, batch in enumerate(batches, 1):
         if ui.paused.is_set():
             return
+        limit = engine.reviewer_limit
+        if not limit:
+            return
+        roles = team.assignments(limit)
         payload = json.dumps(
             dict(
                 goal=current["goal"],
@@ -646,6 +656,9 @@ def specialist_review(session, rounds, current, engine, ui, progress):
         report = saved.get(key, {})
         if report.get("digest") != digest or report.get("model") != engine.model:
             report = saved[key] = dict(digest=digest, model=engine.model, reviews={})
+        elif review_complete(report):
+            continue
+        report["roles"] = list(roles)
         reviews = report["reviews"]
         prompts = {
             role: (
@@ -656,7 +669,7 @@ def specialist_review(session, rounds, current, engine, ui, progress):
                 "Return concise plain-text advice for the lead surgeon in at most 250 words. "
                 "Separate measured effects from hypotheses.\n" + payload
             )
-            for role, task in team.SPECIALISTS.items()
+            for role, task in roles.items()
             if role not in reviews
         }
         if not prompts:
@@ -664,7 +677,7 @@ def specialist_review(session, rounds, current, engine, ui, progress):
         ui.say(f"Ultra review · batch {number}/{len(batches)} · " + ", ".join(prompts))
         active = set()
 
-        def update(event, active=active, reviews=reviews):
+        def update(event, active=active, reviews=reviews, roles=roles):
             if event is None:
                 progress(None)
                 return
@@ -676,9 +689,9 @@ def specialist_review(session, rounds, current, engine, ui, progress):
                 reviews[role] = text
                 save(session / "investigations.json", rounds)
                 ui.say(f"{role} · review saved")
-            progress((len(active), len(reviews)))
+            progress((len(active), len(roles.keys() & reviews.keys()), len(roles)))
 
-        engine.review_specialists(prompts, update)
+        engine.review_specialists(prompts, update, limit=limit)
         if not prompts.keys() <= reviews.keys():
             raise ValueError("Some specialist reviews are still missing. Resume to finish this round.")
 
@@ -729,7 +742,7 @@ def evidence(rounds):
         "specialist_reviews": [
             dict(batch=int(number), model=report["model"], reviews=report["reviews"])
             for number, report in latest.get("specialists", {}).items()
-            if report["reviews"].keys() == team.SPECIALISTS.keys()
+            if review_complete(report)
         ],
         "comparisons": comparisons,
         "known_targets": list(known.values())[:48],

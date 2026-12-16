@@ -39,6 +39,7 @@ Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to t
 | `/surgeon` → `/surgeon mode` | Choose a mode for new sessions or a saved session. Changing the mode preserves the current plan and measurements. |
 | `/settings` → `/tool APIs` | Add a Lambda key for GPU work, a Hugging Face token for restricted downloads or private publication, or a GitHub token for private updates. |
 | `/settings` → `/GPU budget` | Set a default or session budget in USD per rental. Confirm or change it when starting a session or reviewing a quote. |
+| `/settings` → `/agent limit` | Enter the number of reviewers for Ultra. Set a default for new sessions or change a selected or saved session. |
 
 Key entry is masked. Saved API keys are plain text in the local `.env` file with owner-only permissions. Account data, model files, SSH keys, transcripts and reports live under `.opensurgery/`. Both locations are excluded from Git. Keep them private. The surgeon provider receives goal text, selected examples, model samples and relevant patient replies. Use data you have permission to share.
 
@@ -46,9 +47,15 @@ Key entry is masked. Saved API keys are plain text in the local `.env` file with
 
 **Single surgeon** is the default, including for sessions saved before the mode selector was added. OpenSurgery disables delegation in its Open Interpreter requests. For supported OpenAI subscription models, you can choose a reasoning level such as Max while keeping one surgeon.
 
-For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Select a model that advertises Ultra and choose **Ultra · lead surgeon with subagents**. After each measured investigation round, OpenSurgery starts four parallel reviews using the selected model. A behavioral analyst scores the answers, a mechanistic researcher examines the measured components, an experimental designer suggests a new test and an independent reviewer checks for alternative explanations and regressions.
+For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Select a model that advertises Ultra and choose **Ultra · lead surgeon with subagents**.
 
-Each specialist receives the complete target and control answers, traces and temporary test results for the batch. Large rounds split between pairs or tests, keeping each tested answer with its original baseline. **Each batch uses four additional subscription requests.** The GPU continues billing during review. Reviewers cannot run experiments, rent GPUs, save edits or upload models. The lead reconciles the advice with its evidence summary and returns one proposal. OpenSurgery saves each completed review locally and reuses it on resume or correction. The research paper includes the advice for the featured round.
+Open `/agent limit` and enter **0–16** after **Lead +**. The default is **Lead + 4**. Entering `6` lets the lead use up to six reviewers at once. Entering `0` keeps Ultra reasoning and turns off delegation and specialist reviews. This setting leaves Single surgeon unchanged.
+
+During an Ultra session, use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The change applies to the next request or review batch. Work already underway finishes with its original count.
+
+After each measured round, OpenSurgery assigns the selected number of specialists to each batch of results. Four reviewers cover behavior, mechanisms, experimental design and alternative explanations. Smaller teams share those tasks. Larger teams add checks such as replication and scoring. **Each specialist uses one subscription request per batch.** The GPU continues billing during review.
+
+Each specialist receives the complete target and control answers, traces and temporary test results for the batch. Large rounds split between pairs or tests, keeping each tested answer with its original baseline. Reviewers cannot run experiments, rent GPUs, save edits or upload models. The lead reconciles the advice with its evidence summary and returns one proposal. OpenSurgery saves each completed review locally and reuses it on resume or correction. The research paper includes the advice for the featured round.
 
 The **Agents** line shows active specialists and saved reviews for the current batch. During other Ultra requests the lead may also delegate. **1 lead + 0 reviewers** means the lead is working alone. **Idle** means no surgeon request is active. The GPU can still be running experiments or billing during this time.
 
