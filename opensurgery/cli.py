@@ -36,7 +36,6 @@ class Workbench:
         self.ui = ui
         self.session = None
         self.agents = None
-        self.specialists = None
         self.download = None
         self.upload_percent = None
         self.rental_stack = None
@@ -100,18 +99,11 @@ class Workbench:
             agents = [("", "\n Agents  ")]
             limit = (state if session else self.prefs).get("reviewer_limit", team.DEFAULT_REVIEWERS)
             counts = self.agents
-            specialists = self.specialists
-            if specialists is not None:
-                active, done, total = specialists
-                agents.append((
-                    "ansibrightgreen",
-                    f"Specialists  {active} active  ·  {done}/{total} reviews saved",
-                ))
-            elif counts is None:
+            if counts is None:
                 agents.append(("", "Idle"))
             else:
                 active, total = counts
-                label = "reviewer" if active == 1 else "reviewers"
+                label = "subagent" if active == 1 else "subagents"
                 agents.append(("ansibrightgreen", f"1 lead + {active} {label}"))
                 if total != active:
                     agents.append(("", f"  ·  {total} spawned this request"))
@@ -133,12 +125,8 @@ class Workbench:
         self.ui.app.invalidate()
         if counts is None and previous and previous[1]:
             total = previous[1]
-            label = "reviewer" if total == 1 else "reviewers"
+            label = "subagent" if total == 1 else "subagents"
             self.ui.say(f"Ultra · the lead spawned {total} {label} during this request.")
-
-    def update_specialists(self, counts):
-        self.specialists = counts
-        self.ui.app.invalidate()
 
     def update_download(self, progress):
         self.download = progress
@@ -421,12 +409,12 @@ class Workbench:
             current = state.get("reviewer_limit", team.DEFAULT_REVIEWERS)
             scope = state["name"] if target else "Default for new sessions"
             self.ui.say(
-                f"{scope} · Ultra · Lead + {current}. Enter the number of reviewers. "
-                "Each specialist uses a subscription request per batch. Zero keeps the lead alone."
+                f"{scope} · Ultra · Lead + {current} max. Enter the maximum simultaneous subagents. "
+                "The lead chooses how many to use and assigns their tasks. Zero keeps the lead alone."
             )
             while True:
                 value = self.ui.ask(
-                    f"Ultra reviewers (0–{team.MAX_REVIEWERS})", str(current), prefix="Lead +"
+                    f"Ultra subagent limit (0–{team.MAX_REVIEWERS})", str(current), prefix="Lead +"
                 )
                 try:
                     count = team.reviewer_limit(value)
@@ -601,8 +589,8 @@ class Workbench:
         single, ultra = "Single surgeon", "Ultra · lead surgeon with subagents"
         if "ultra" in levels:
             self.ui.say(
-                "Single surgeon works alone. Set the Ultra reviewer count in /settings → /agent limit. "
-                "Each specialist review uses your subscription. "
+                "Single surgeon works alone. The Ultra lead chooses when and what to delegate. "
+                "Set the maximum in /settings → /agent limit. Subagents use your subscription. "
                 "You still approve all checkpoint edits."
             )
             choice = self.pick(
@@ -1158,12 +1146,6 @@ class Workbench:
             save(path, rounds)
             if self.ui.paused.is_set():
                 return
-            if state["surgeon"].get("reasoning_effort") == "ultra" and engine.reviewer_limit:
-                investigation.specialist_review(
-                    self.session, rounds, current, engine, self.ui, self.update_specialists
-                )
-                if self.ui.paused.is_set():
-                    return
             self.ui.say("Measurements saved. The surgeon is reviewing the results…")
             planning = dict(
                 state,
@@ -1171,7 +1153,10 @@ class Workbench:
                 baseline=(baseline or {}).get("questions"),
                 automatic_research=automatic,
                 discussion=workflow.surgeon_context(state),
-                investigations=investigation.evidence(workflow.matching_rounds(rounds, state)),
+                investigations=investigation.evidence(
+                    workflow.matching_rounds(rounds, state),
+                    full_replies=state["surgeon"].get("reasoning_effort") == "ultra",
+                ),
                 evaluation=workflow.grade_summary(self.session, state),
             )
             proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)

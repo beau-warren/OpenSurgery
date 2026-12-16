@@ -504,7 +504,7 @@ class Terminal:
             return
         self.close_limit()
         if reviewers:
-            self.say(f"Lead + {amount} saved for this session. Applies to the next request or review batch.")
+            self.say(f"Lead + {amount} max saved for this session. Applies to the next request.")
         else:
             self.say(f"Session GPU budget saved · ${amount:.2f} total per rental. Clock unchanged.")
 
@@ -522,7 +522,7 @@ class Terminal:
                     return f" Apply Lead + {self.limit_confirm} from the next request? Enter confirms · Esc cancels"
                 return f" Apply ${self.limit_confirm:.2f} total per rental to this session? Enter confirms · Esc cancels"
             if self.editing == "/agent limit":
-                return self.limit_error or f" Reviewers 0–{team.MAX_REVIEWERS} · Each uses your subscription · Enter to review · Esc cancels"
+                return self.limit_error or f" Max subagents 0–{team.MAX_REVIEWERS} · Lead chooses tasks · Enter to review · Esc cancels"
             return (
                 self.limit_error
                 or " New total GPU budget in USD including spend · Enter to review · Esc cancels"

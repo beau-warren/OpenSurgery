@@ -39,7 +39,7 @@ Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to t
 | `/surgeon` → `/surgeon mode` | Choose a mode for new sessions or a saved session. Changing the mode preserves the current plan and measurements. |
 | `/settings` → `/tool APIs` | Add a Lambda key for GPU work, a Hugging Face token for restricted downloads or private publication, or a GitHub token for private updates. |
 | `/settings` → `/GPU budget` | Set a default or session budget in USD per rental. Confirm or change it when starting a session or reviewing a quote. |
-| `/settings` → `/agent limit` | Enter the number of reviewers for Ultra. Set a default for new sessions or change a selected or saved session. |
+| `/settings` → `/agent limit` | Set the maximum number of simultaneous Ultra subagents for new sessions or for a selected or saved session. |
 
 Key entry is masked. Saved API keys are plain text in the local `.env` file with owner-only permissions. Account data, model files, SSH keys, transcripts and reports live under `.opensurgery/`. Both locations are excluded from Git. Keep them private. The surgeon provider receives goal text, selected examples, model samples and relevant patient replies. Use data you have permission to share.
 
@@ -49,15 +49,15 @@ Key entry is masked. Saved API keys are plain text in the local `.env` file with
 
 For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Select a model that advertises Ultra and choose **Ultra · lead surgeon with subagents**.
 
-Open `/agent limit` and enter **0–16** after **Lead +**. The default is **Lead + 4**. Entering `6` lets the lead use up to six reviewers at once. Entering `0` keeps Ultra reasoning and turns off delegation and specialist reviews. This setting leaves Single surgeon unchanged.
+Open `/agent limit` and enter **0–16** after **Lead +**. The default is **Lead + 4**. With **Lead + 6**, the lead can work alone or use up to six subagents at once. Entering `0` keeps Ultra reasoning and turns off delegation. This setting leaves Single surgeon unchanged.
 
-During a running Ultra session, press **F4** to adjust the agent cap while the surgeon works. You can also use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The change applies to the next request or review batch. Work already underway finishes with its original count. The GPU keeps running.
+During a running Ultra session, press **F4** to adjust the cap while the surgeon works. You can also use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The new cap applies to the next surgeon request. Work underway finishes with its original cap. The GPU keeps running.
 
-After each measured round, OpenSurgery assigns the selected number of specialists to each batch of results. Four reviewers cover behavior, mechanisms, experimental design and alternative explanations. Smaller teams share those tasks. Larger teams add checks such as replication and scoring. **Each specialist uses one subscription request per batch.** The GPU continues billing during review.
+The lead decides when to delegate, how many subagents to use and what to assign them. It might ask one subagent to design follow-up questions and another to check a competing explanation. The lead weighs their findings and returns one proposal. Delegation uses your subscription. Rented GPUs continue billing during analysis.
 
-Each specialist receives the complete target and control answers, traces and temporary test results for the batch. Large rounds split between pairs or tests, keeping each tested answer with its original baseline. Reviewers cannot run experiments, rent GPUs, save edits or upload models. The lead reconciles the advice with its evidence summary and returns one proposal. OpenSurgery saves each completed review locally and reuses it on resume or correction. The research paper includes the advice for the featured round.
+After measurements, the Ultra lead gets the target and control replies and experimental results. Large rounds use excerpts from each pair. Full records and any specialist notes from earlier versions stay in the session. Subagents analyze information the lead supplies. The harness runs patient interviews and experiments. You still approve GPU launches, checkpoint edits and uploads.
 
-The **Agents** line shows active specialists and saved reviews for the current batch. During other Ultra requests the lead may also delegate. **1 lead + 0 reviewers** means the lead is working alone. **Idle** means no surgeon request is active. The GPU can still be running experiments or billing during this time.
+The **Agents** line shows the current count and the configured maximum. **1 lead + 0 subagents** means the lead is working alone. **Spawned this request** counts distinct subagents, including ones that have finished. **Idle** means no surgeon request is active. The GPU can still be running experiments or billing during this time.
 
 To change an existing session before resuming it, finish any active rental, then choose `/surgeon mode` → **Saved session**. Select the session and the new mode. This leaves the default for future sessions unchanged. The research record identifies the mode used for design and review.
 
