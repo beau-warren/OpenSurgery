@@ -250,6 +250,11 @@ class Terminal:
             elif not self.busy and not self.waiting:
                 self.accept_input("/budget")
 
+        @keys.add("f4")
+        def edit_agent_limit(event):
+            if self.live_reviewers and not self.mask:
+                self.open_limit("/agent limit")
+
         @keys.add("pageup")
         def up(event):
             self.move_history(max(1, self.transcript_height() - 1))
@@ -313,7 +318,7 @@ class Terminal:
                 Window(
                     FormattedTextControl(self.input_hint),
                     height=1,
-                    style=lambda: "class:confirm" if self.confirming else "class:hint",
+                    style=lambda: "class:confirm" if self.confirming and not self.editing else "class:hint",
                 ),
                 editor,
             ]
@@ -328,7 +333,7 @@ class Terminal:
                 {
                     "": "bg:#292d30 #ebe9df",
                     "header": "bg:#000000 #f6f2e6 bold",
-                    "title-shadow": "#52606c nobold",
+                    "title-shadow": "#8b0000 nobold",
                     "edge": "bg:#181a1c #697074",
                     "hint": "bg:#ffffff #a31d24 bold",
                     "pause": "#ff7575 bold",
@@ -405,12 +410,6 @@ class Terminal:
         else:
             self.menu.open(())
 
-    def refresh_prompt(self):
-        # Prompt requests run on the workbench thread. Only the UI loop updates the popup.
-        if self.app.loop:
-            self.app.loop.call_soon_threadsafe(self.filter_menu, self.buffer)
-        self.app.invalidate()
-
     def clear_input(self):
         self.buffer.reset()
         self.menu.open(())
@@ -427,13 +426,15 @@ class Terminal:
 
     def set_live_budget(self, control):
         self.live_budget = control
-        self.refresh_limits()
+        self.refresh_prompt()
 
     def set_live_reviewers(self, control):
         self.live_reviewers = control
-        self.refresh_limits()
+        self.refresh_prompt()
 
-    def refresh_limits(self):
+    def refresh_prompt(self):
+        # A worker prompt can arrive mid-edit. Keep the numeric confirmation
+        # intact until the operator finishes or the session releases its control.
         def refresh():
             if self.limit_editor and self.limit_editor[1] is not self.limit_control(self.editing):
                 self.close_limit()
@@ -452,6 +453,8 @@ class Terminal:
             return
         self.latest()
         self.copy_mode = False
+        # Require a fresh draw of any underlying GPU launch prompt after editing.
+        self.confirm_visible = False
         self.limit_visible = False
         previous = self.limit_editor[2:] if self.limit_editor else (self.buffer.document, self.menu.index)
         self.limit_editor = (command, control, *previous)
@@ -464,6 +467,7 @@ class Terminal:
             return
         _, _, document, selected = self.limit_editor
         self.limit_editor = self.limit_confirm = None
+        self.limit_visible = False
         self.limit_error = ""
         self.buffer.reset(document=document)
         self.filter_menu(self.buffer)
@@ -518,7 +522,9 @@ class Terminal:
                 self.limit_error
                 or " New total GPU budget in USD including spend · Enter to review · Esc cancels"
             )
-        shortcut = " · F3 budget" if self.live_budget else ""
+        shortcut = " · F3 budget" if self.live_budget and not self.mask else ""
+        if self.live_reviewers and not self.mask:
+            shortcut += " · F4 agent cap"
         if self.menu.options:
             return (
                 (self.question or "Commands")
@@ -529,7 +535,7 @@ class Terminal:
             # The UI loop draws the hint before it handles another keypress.
             self.confirm_visible = self.confirming
             return self.question + shortcut + " · Esc cancels"
-        return "/ or \\ commands · Tab menu" + shortcut + " · PgUp/PgDn history · F2 copy"
+        return "/ or \\ commands · Tab" + shortcut + " · PgUp/PgDn history · F2 copy"
 
     def transcript_height(self):
         height = self.output.render_info.window_height if self.output.render_info else 12

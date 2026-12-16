@@ -51,7 +51,7 @@ For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Se
 
 Open `/agent limit` and enter **0–16** after **Lead +**. The default is **Lead + 4**. Entering `6` lets the lead use up to six reviewers at once. Entering `0` keeps Ultra reasoning and turns off delegation and specialist reviews. This setting leaves Single surgeon unchanged.
 
-During an Ultra session, use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The change applies to the next request or review batch. Work already underway finishes with its original count.
+During a running Ultra session, press **F4** to adjust the agent cap while the surgeon works. You can also use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The change applies to the next request or review batch. Work already underway finishes with its original count. The GPU keeps running.
 
 After each measured round, OpenSurgery assigns the selected number of specialists to each batch of results. Four reviewers cover behavior, mechanisms, experimental design and alternative explanations. Smaller teams share those tasks. Larger teams add checks such as replication and scoring. **Each specialist uses one subscription request per batch.** The GPU continues billing during review.
 
