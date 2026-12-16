@@ -1,10 +1,12 @@
 """Read-only paired measurements in the patient container."""
 
 import json
+import re
 import sys
 from contextlib import ExitStack, contextmanager
 
 import torch
+import transformers
 
 if __package__:
     from . import patient, weights
@@ -21,6 +23,93 @@ def projections(model):
             yield name, module, "head"
         elif name.endswith((".mlp.down_proj", ".mlp.c_proj")):
             yield name, module, "neuron"
+
+
+def attention_map(tokenizer, model, batch, projection, index):
+    """Supplementary final-query attention. Keep the patch experiment on the original backend."""
+    match = re.search(r"\.(?:layers|h)\.(\d+)\.", projection)
+    if not match or batch.input_ids.shape[1] > 256:
+        return []
+    config = model.config
+    previous = getattr(config, "_attn_implementation", None)
+    try:
+        config._attn_implementation = "eager"
+        output = model(**batch, use_cache=False, output_attentions=True)
+        if not output.attentions:
+            return []
+        layer = output.attentions[int(match[1])]
+        if layer is None:
+            return []
+        scores = layer[0, index, -1].float()
+        return [dict(position=i, token=tokenizer.decode(batch.input_ids[0, i:i+1])[:80],
+                     mass=float(scores[i])) for i in scores.topk(min(8, scores.numel())).indices.tolist()]
+    except (IndexError, AttributeError, NotImplementedError, TypeError, ValueError):
+        return []
+    finally:
+        config._attn_implementation = previous
+
+
+@torch.inference_mode()
+def patch_pair(tokenizer, model, prompts, spec):
+    """Swap one final-position activation in each direction and measure a signed token margin."""
+    name, index = spec["projection"], spec["index"]
+    selected = next(((m, k) for n, m, k in projections(model) if n == name), None)
+    if selected is None or type(index) is not int or index < 0:
+        raise ValueError("Unknown projection or component index")
+    module, kind = selected
+    batches = [patient.prepare_input(tokenizer, model, p, 2048)[0] for p in prompts]
+    labels = spec.get("tokens", [])
+    ids = [tokenizer.encode(t, add_special_tokens=False) for t in labels]
+    if ids and (len(ids) != 2 or any(len(t) != 1 for t in ids) or ids[0] == ids[1]):
+        raise ValueError("Patch labels must be two distinct single tokens. Omit tokens for auto selection")
+    activations = []
+
+    def snapshot(_, inputs):
+        activations.append(inputs[0][0, -1].clone())
+
+    def logits(batch):
+        return model(**batch, use_cache=False).logits[0, -1].float().clone()
+
+    with module.register_forward_pre_hook(snapshot):
+        original = [logits(batch) for batch in batches]
+    if len(activations) != 2:
+        raise ValueError("Expected exactly one projection call per prompt")
+    num = activations[0].numel()
+    heads = model.config.num_attention_heads if kind == "head" else num
+    width, remainder = divmod(num, heads)
+    if remainder or index >= heads or not width:
+        raise ValueError("Component index outside projection width")
+    span = slice(index * width, (index + 1) * width)
+    if ids:
+        a, b = (t[0] for t in ids)
+    else:
+        a = int(original[0].argmax())
+        b = next(i for i in original[1].topk(2).indices.tolist() if i != a)
+    if max(a, b) >= len(original[0]):
+        raise ValueError("Label exceeds the output vocabulary")
+
+    def margin(scores):
+        return float(scores[a] - scores[b])
+
+    def replace(_, inputs):
+        values = inputs[0].clone()
+        values[0, -1, span] = donor[span]
+        return (values, *inputs[1:])
+
+    rows = []
+    for i, batch in enumerate(batches):
+        donor = activations[1 - i]
+        with module.register_forward_pre_hook(replace):
+            patched = logits(batch)
+        clean = margin(original[i])
+        if not torch.equal(logits(batch), original[i]):
+            raise RuntimeError("Patch restoration failed to reproduce the original logits")
+        attention = attention_map(tokenizer, model, batch, name, index) if kind == "head" else []
+        rows.append(dict(before=clean, after=margin(patched), delta=margin(patched)-clean,
+                         attention=attention))
+    return dict(projection=name, index=index, kind=kind, width=width, token_ids=[a, b],
+                labels=[tokenizer.decode([t])[:80] for t in (a, b)], automatic_labels=not ids,
+                directions=rows, restored=True)
 
 
 def trace_prompt(model, batch):
@@ -108,13 +197,39 @@ def ablate(model, candidate, *others):
 
 
 @contextmanager
-def trial_weight(model, edit):
+def trial_weight(model, edit, projection_hashes=None):
     # Only the loaded parameter changes. The checkpoint is mounted read-only.
     name = edit["tensor"]
     parameter = dict(model.named_parameters(remove_duplicate=False)).get(name)
     if parameter is None or not parameter.is_contiguous():
         raise ValueError(f"No contiguous parameter for {name}")
     weights.validate(edit, {name: {"shape": parameter.shape}})
+    if edit["op"] == "project_out":
+        target = parameter.detach()
+        columns = edit["columns"]
+        original = target[:, columns].clone()
+        result = weights.project(original.double().cpu().numpy(),
+                                 target[:, edit["basis"]].double().cpu().numpy(), edit["value"])
+        dtype = {torch.float64: "F64", torch.float32: "F32", torch.float16: "F16",
+                 torch.bfloat16: "BF16"}.get(original.dtype)
+        if not dtype:
+            raise ValueError("Unsupported projection precision")
+        rounded = result.astype(weights.DTYPES[dtype])
+        changed = torch.from_numpy(rounded.astype(float)).to(original)
+        if not torch.isfinite(changed).all():
+            raise ValueError("Projection overflows the patient dtype")
+        try:
+            target[:, columns] = changed
+            if projection_hashes is not None:
+                def raw(values):
+                    return values.contiguous().view(torch.uint8).cpu().numpy()
+                projection_hashes[name] = weights.projection_hash(raw(original), raw(target[:, columns]))
+            yield int((changed != original).sum().item())
+        finally:
+            target[:, columns] = original
+            if not torch.equal(target[:, columns], original):
+                raise RuntimeError("Failed to restore projected columns")
+        return
     if edit["count"] > weights.MAX_SLICE:
         raise ValueError("Temporary slice exceeds the trial limit")
     target = parameter.detach().view(-1).narrow(0, edit["start"], edit["count"])
@@ -134,7 +249,9 @@ def trial_weight(model, edit):
 @torch.inference_mode()
 def measure(tokenizer, model, prompts, experiment, *, serial=False, logits_only=False):
     batches = [patient.prepare_input(tokenizer, model, prompt, 2048)[0] for prompt in prompts]
-    result = {}
+    result = {"runtime": dict(torch=str(torch.__version__), transformers=transformers.__version__,
+                              dtype=str(model.dtype), device=str(model.device),
+                              attention=getattr(model.config, "_attn_implementation", None))}
     with ExitStack() as stack:
         if experiment and not experiment.get("screen"):
             before = [model(**batch, use_cache=False).logits[0, -1].float().clone() for batch in batches]
@@ -152,9 +269,12 @@ def measure(tokenizer, model, prompts, experiment, *, serial=False, logits_only=
             for group in groups.values():
                 stack.enter_context(ablate(model, *group))
             if edits:
+                hashes = {}
                 result["changed_weights"] = sum(
-                    stack.enter_context(trial_weight(model, edit)) for edit in edits
+                    stack.enter_context(trial_weight(model, edit, hashes)) for edit in edits
                 )
+                if hashes:
+                    result["projection_hashes"] = hashes
             result["max_abs_logit_delta"] = [
                 (model(**batch, use_cache=False).logits[0, -1].float() - prior).abs().max().item()
                 for batch, prior in zip(batches, before, strict=True)
@@ -264,7 +384,12 @@ if __name__ == "__main__":
     for line in sys.stdin:
         task = json.loads(line)
         try:
-            if "parallel_masks" in task:
+            if "patch" in task:
+                try:
+                    response = patch_pair(tok, net, task["prompts"], task["patch"])
+                except ValueError as exc:
+                    response = {"unavailable": str(exc)[:300]}
+            elif "parallel_masks" in task:
                 response = parallel_masks(tok, net, task["parallel_masks"])
             else:
                 response = measure(

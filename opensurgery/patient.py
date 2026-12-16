@@ -1,6 +1,7 @@
 """Isolated JSON-lines text inference. This process has no command or tool dispatcher."""
 
 import gc
+import hashlib
 import json
 import sys
 from contextlib import nullcontext
@@ -59,6 +60,7 @@ def decode(tokenizer, model, generated, tokens, norms):
         "layer_rms": norms,
         "finish_reason": "stop" if stop is not None or len(generated) < tokens else "length",
         "generated_tokens": len(generated),
+        "token_sha256": hashlib.sha256(json.dumps(generated.tolist()).encode()).hexdigest(),
     }
 
 
@@ -72,7 +74,8 @@ def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=()):
             norms = [float(h[0, -1].float().square().mean().sqrt().item()) for h in out.hidden_states]
             del out
         ids = model.generate(
-            **batch, do_sample=False, max_new_tokens=tokens, pad_token_id=tokenizer.eos_token_id
+            **batch, do_sample=False, num_beams=1, use_cache=True, max_new_tokens=tokens,
+            pad_token_id=tokenizer.eos_token_id
         )
     return decode(tokenizer, model, ids[0, prompt_length:], tokens, norms)
 
@@ -113,7 +116,8 @@ def padded_generation(tokenizer, model, rows, tokens):
                 for row in rows
             ]
         )
-    ids = model.generate(**batch, do_sample=False, max_new_tokens=tokens, pad_token_id=pad)
+    ids = model.generate(**batch, do_sample=False, num_beams=1, use_cache=True,
+                         max_new_tokens=tokens, pad_token_id=pad)
     if len(ids) != len(rows):
         raise ValueError("Expected a single generated answer per interview question")
     return [decode(tokenizer, model, row[length:], tokens, []) for row in ids]

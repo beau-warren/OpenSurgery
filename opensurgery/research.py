@@ -1,16 +1,20 @@
 """Offline, script-free reports derived from the saved measurements."""
 
 import re
+import json
 from difflib import SequenceMatcher
 from html import escape
 
-from . import investigation, regions, validation
+from . import investigation, regions, validation, weights
 from .storage import write_file
 from .surgeon import mode_label
 from .terminal import ACTIVITY, PATIENT, SURGEON, transcript_text
 
 
 def edit_operation(edit, index):
+    if edit["op"] == "project_out":
+        return (f"{index}. {edit['tensor']} · {weights.location(edit)} · subtract "
+                f"{edit['value']} × the component along the normalized mean of the basis columns")
     start, count = edit["start"], edit["count"]
     positions = str(start) if count == 1 else f"{start}–{start + count - 1}"
     action = {"scale": "multiply by", "add": "add", "set": "set to"}[edit["op"]]
@@ -181,6 +185,51 @@ small{color:#47605c}code{font-size:14px;color:#304e4c;white-space:pre-wrap}
 """
 
 
+def patch_figure(number, patch):
+    if "unavailable" in patch:
+        yield f"<p>Pair {number} · patch unavailable · {escape(patch['unavailable'])}</p>"
+        return
+    name = escape(patch["projection"])
+    labels = " − ".join(escape(repr(t)) for t in patch["labels"])
+    choice = "exploratory, selected from the original predictions" if patch["automatic_labels"] else "preselected"
+    yield (f"<h3>Pair {number} · activation swap</h3><p><code>{name}</code> · "
+           f"{escape(patch['kind'])} {int(patch['index'])} · final input position</p>"
+           f"<p>The margin is the difference in next-token scores for <code>{labels}</code> "
+           f"({choice}). A positive shift favors the first token. We replaced one component "
+           "at a time and verified that removing the hook restored the original scores.</p>")
+    for row, donor, receiver in zip(patch["directions"], ("Control", "Target"), ("Target", "Control"), strict=True):
+        yield (
+            '<svg role="img" viewBox="0 0 700 80" style="width:100%" xmlns="http://www.w3.org/2000/svg">'
+            f'<title>{donor} activation transferred to {receiver.lower()}, margin shift {row["delta"]:+.4g}</title>'
+            '<path d="M150 40H540" stroke="#467e78" stroke-width="2"/>'
+            '<path d="M201 34l10 6-10 6 M477 34l10 6-10 6" fill="#467e78"/>'
+            '<rect x="0" y="8" width="184" height="64" rx="7" fill="#e3efee"/>'
+            '<rect x="218" y="8" width="238" height="64" rx="7" fill="#164b48"/>'
+            '<rect x="494" y="8" width="206" height="64" rx="7" fill="#fae7de"/>'
+            '<g text-anchor="middle" font-size="16" fill="#183331">'
+            f'<text x="92" y="46">{donor} activation</text>'
+            f'<text x="337" y="46" fill="white">{receiver} · {escape(patch["kind"])} {int(patch["index"])}</text>'
+            f'<text x="597" y="34">{row["before"]:.4g} → {row["after"]:.4g}</text>'
+            f'<text x="597" y="57">Δ {row["delta"]:+.4g}</text></g></svg>'
+        )
+        if row["attention"]:
+            yield (f"<details><summary>{receiver} attention · strongest input positions</summary>"
+                   "<p>Attention shows where this head looked. The swap measures its effect on the chosen score.</p>")
+            for item in row["attention"]:
+                yield (f'<div><code>{item["position"]} · {escape(repr(item["token"]))}</code> · '
+                       f'{item["mass"]:.1%}<div class="track"><div class="bar" '
+                       f'style="width:{100*item["mass"]:.3f}%"></div></div></div>')
+            yield "</details>"
+
+
+def notebooks(record):
+    yield "Lead design", record.get("observations", [])
+    for job in record.get("regions", []):
+        yield f"Specialist {job['id']}", job.get("notebook", [])
+    decision = record.get("assessment") or record.get("validation", {}).get("candidate", {})
+    yield "Lead assessment", decision.get("observations", [])
+
+
 def write_visual(session, state, verdict, grades, rounds, replay, held_out):
     def text(value):
         return escape(str(value))
@@ -263,6 +312,8 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
             ]
         )
         for i, row in enumerate(r["results"], 1):
+            if "patch" in row:
+                parts.extend(patch_figure(i, row["patch"]))
             if source_round := row["baseline"].get("reused_from"):
                 parts.append(f"<p>Pair {i} · baseline reused from round {text(source_round)}</p>")
             for j, test in enumerate(row["tests"], 1):
@@ -292,6 +343,10 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
             ])
             for n, (pair, original, trial, side) in enumerate(validation.comparisons(check), 1):
                 grade = check["grades"][n - 1]
+                if check.get("controls"):
+                    stable = check["controls"][n-1]["stable"]
+                    parts.append(f"<p>Pair {n} · identity and restoration · "
+                                 f"{'exact token match' if stable else 'failed, excluded from grading'}</p>")
                 parts.append(
                     f"<p>Pair {n} · temporary edits were {text(side)} · "
                     f"target preference {text(grade['target'])} · control preference {text(grade['control'])}"
@@ -317,6 +372,12 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         )
     for i, step in enumerate(state["steps"], 1):
         audit, edit = step["audit"], step["edit"]
+        if edit["op"] == "project_out":
+            parts.append(
+                "<p><code>w′ = w − α u (uᵀw)</code><br>For each selected column w, we subtracted "
+                "a fraction α of the component it shared with direction u. We computed u from "
+                "the mean of the original basis columns and scaled it to unit length.</p>"
+            )
         count, changed = edit["count"], audit["changed"]
         parts.extend(
             [
@@ -375,9 +436,33 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
     ):
         if verdict.get(key):
             parts.append(f"<small>{label}</small><p>{text(verdict[key])}</p>")
+    parts.append("<h2>Reproducibility</h2>")
+    for number, record in enumerate(rounds, 1):
+        if record.get("protocol") != 2:
+            continue
+        parts.append(f"<details><summary>Round {number} · {text(record.get('status'))} · "
+                     f"{text(record['proposal']['hypothesis'])}</summary>")
+        parts.append(f"<p>Checkpoint · <code>{text(json.dumps(record.get('checkpoint', {})))}</code></p>")
+        for owner, entries in notebooks(record):
+            for cell in entries:
+                if "python" in cell:
+                    parts.append(f"<p><b>{text(owner)}</b> · {text(cell['purpose'])}</p>"
+                                 f"<code>{text(cell['python'])}</code>"
+                                 f"<p>Output · {text(cell.get('result', cell.get('error')))}</p>")
+        for n, row in enumerate(record["results"], 1):
+            if "patch" in row and number != source:
+                parts.extend(patch_figure(n, row["patch"]))
+            if runtime := row["baseline"].get("runtime"):
+                parts.append(f"<p>Pair {n} · <code>{text(json.dumps(runtime))}</code></p>")
+            for j, entry in enumerate([row["baseline"], *row["tests"]]):
+                if "token_sha256" in entry:
+                    label = investigation.label(entry["experiment"]) if j else "Baseline"
+                    hashes = " · ".join(text(h) for h in entry["token_sha256"])
+                    parts.append(f"<p>P{n}.{j} · {text(label)} · {text(entry['decoding'])}<br>"
+                                 f"<code>{hashes}</code></p>")
+        parts.append("</details>")
     parts.extend(
         [
-            "<h2>Reproducibility</h2>",
             f"<p>Base revision · <code>{text(state.get('revision', 'Unknown'))}</code></p>",
             f"<p>Planning data · {text(state.get('dataset') or 'No external dataset')}</p>",
             (

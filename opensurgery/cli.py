@@ -915,7 +915,7 @@ class Workbench:
         self.ui.say(f"Committed edits · {len(state['steps'])}")
         for step in state["steps"]:
             edit = step["edit"]
-            self.ui.say(f"{edit['tensor']} · {edit['op']} · {edit['count']} weights at {edit['start']}")
+            self.ui.say(f"{edit['tensor']} · {edit['op']} · {edit['count']} weights at {weights.location(edit)}")
 
     def resume(self):
         self.select_session()
@@ -1285,6 +1285,7 @@ class Workbench:
                         self.update_specialists,
                         lambda: save(path, rounds),
                         adaptive,
+                        files=files,
                     )
                     if self.ui.paused.is_set():
                         return
@@ -1338,7 +1339,7 @@ class Workbench:
                     save(path, rounds)
                 pending = validation.remaining(check)
                 if pending:
-                    minutes = pending * investigation.MINUTES_PER_COMPARISON
+                    minutes = 2 * pending * investigation.MINUTES_PER_COMPARISON
                     remote = self.staged_worker(state, "investigation", minutes)
                     if remote is None:
                         return
@@ -1523,7 +1524,7 @@ class Workbench:
                 f"Risks · {plan.get('risks', 'Unassessed')}",
                 style=SURGEON,
             )
-            self.ui.say("Proposed checkpoint changes · flat positions counted from zero")
+            self.ui.say("Proposed checkpoint changes · positions and columns counted from zero")
             for i, (edit, (before, after)) in enumerate(zip(remaining, previews, strict=True), 1):
                 self.ui.say(research.edit_operation(edit, i))
                 self.ui.say(f"Reason · {edit['reason']}", style=SURGEON)

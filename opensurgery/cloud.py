@@ -447,6 +447,14 @@ def checked_comparison(result, experiment):
             if type(changed) is not int or not 0 <= changed <= sum(e["count"] for e in edits):
                 raise ValueError("Invalid temporary weight change count")
             row["changed_weights"] = changed
+            projected = {e["tensor"] for e in edits if e["op"] == "project_out"}
+            if projected:
+                hashes = result.get("projection_hashes")
+                if (not isinstance(hashes, dict) or set(hashes) != projected
+                        or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
+                                   for h in hashes.values())):
+                    raise ValueError("Missing projection checksums")
+                row["projection_hashes"] = hashes
         return row
 
     traces = result.get("layer_rms")
@@ -498,11 +506,25 @@ def checked_comparison(result, experiment):
     return row
 
 
+def fingerprints(raw, row):
+    hashes = [r.get("token_sha256") for r in raw["answers"]]
+    if not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes):
+        raise ValueError("Missing generated-token fingerprints. Rebuild the research worker.")
+    return dict(row, token_sha256=hashes, runtime=raw.get("runtime", {}))
+
+
+def matches(original, other):
+    return bool(original.get("token_sha256")) and all(
+        original.get(k) == other.get(k) for k in ("token_sha256", "answers", "runtime")
+    )
+
+
 class Measurements:
     """One loaded patient. Only immutable experiments share a generation batch."""
 
-    def __init__(self, request):
+    def __init__(self, request, *, protocol=1):
         self.request = request
+        self.protocol = protocol
 
     def __call__(self, prompts, experiment, *, serial=False):
         payload = {"prompts": prompts, "experiment": experiment}
@@ -510,7 +532,34 @@ class Measurements:
             payload["serial"] = True
         return checked_comparison(self.request(payload), experiment)
 
-    def parallel(self, tasks):
+    def serial(self, prompts, experiment):
+        raw = self.request({"prompts": prompts, "experiment": experiment, "serial": True})
+        row = checked_comparison(raw, experiment)
+        return dict(fingerprints(raw, row), decoding="greedy, batch 1")
+
+    def patch(self, prompts, spec):
+        result = self.request({"prompts": prompts, "patch": spec})
+        if isinstance(result, dict) and isinstance(result.get("unavailable"), str):
+            return {"unavailable": result["unavailable"][:300]}
+        if (not isinstance(result, dict) or result.get("restored") is not True
+                or result.get("projection") != spec["projection"] or result.get("index") != spec["index"]
+                or result.get("kind") not in ("head", "neuron")
+                or not isinstance(result.get("labels"), list) or len(result["labels"]) != 2
+                or not isinstance(result.get("directions"), list) or len(result["directions"]) != 2):
+            raise ValueError("Incomplete activation patch or failed restoration")
+        for row in result["directions"]:
+            if (not isinstance(row, dict)
+                    or not all(type(row.get(k)) in (int, float) and math.isfinite(row[k])
+                               for k in ("before", "after", "delta"))
+                    or not math.isclose(row["after"] - row["before"], row["delta"])
+                    or not isinstance(row.get("attention"), list) or len(row["attention"]) > 8
+                    or any(not isinstance(a, dict) or type(a.get("position")) is not int
+                           or not isinstance(a.get("token"), str) or type(a.get("mass")) not in (int,float)
+                           or not 0 <= a["mass"] <= 1 for a in row["attention"])):
+                raise ValueError("Invalid activation patch measurements")
+        return result
+
+    def parallel(self, tasks, *, verify=False):
         from . import weights
 
         if any(
@@ -532,7 +581,19 @@ class Measurements:
             or sum(sizes) != 2 * len(rows)
         ):
             raise ValueError("Invalid patient batch size")
-        return [checked_comparison(row, tasks[i][1]) for i, row in enumerate(rows)], sizes
+        checked = [checked_comparison(row, tasks[i][1]) for i, row in enumerate(rows)]
+        if verify:
+            checked = [fingerprints(raw, row) for raw, row in zip(rows, checked, strict=True)]
+        return checked, sizes
+
+    def matched_masks(self, tasks, baselines):
+        """Accept parallel masks only if unmasked decoding replicates the serial baselines."""
+        clean, sizes = self.parallel([(p, None) for p, _ in tasks], verify=True)
+        if all(matches(baselines[i], row) for i, row in enumerate(clean)):
+            masked, actual = self.parallel(tasks, verify=True)
+            if sizes == actual:
+                return [dict(r, decoding="batch control matched", sizes=sizes) for r in masked], sizes
+        return [self.serial(*t) for t in tasks[:len(clean)]], [1] * (2 * len(clean))
 
 
 class Remote:
@@ -784,7 +845,7 @@ class Remote:
     @contextlib.contextmanager
     def investigation(self):
         with self._patient_stream("probes.py", 360) as request:
-            yield Measurements(request)
+            yield Measurements(request, protocol=2)
 
     def answers(self, folder, prompts, trace=False):
         result = self.run(

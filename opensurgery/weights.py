@@ -14,6 +14,13 @@ from safetensors import safe_open
 DTYPES = {"F16": "<f2", "BF16": ml_dtypes.bfloat16, "F32": "<f4", "F64": "<f8"}
 BLOCK = 262144
 MAX_SLICE = 4096
+PROJECTION_HELP = (
+    ' A 2D matrix also supports {"tensor":"...", "op":"project_out", "columns":[2,7], '
+    '"basis":[2,7,9], "value":0.5, "reason":"..."}. Omit start and count. '
+    "For each selected column w, subtract value * u * (u.T @ w), where u is the normalized "
+    "mean of the original basis columns. Use a gain in [0,1], 1–128 unique zero-based "
+    "indices in each list and only one operation on this matrix per combined intervention."
+)
 
 
 def parts(experiment):
@@ -29,6 +36,8 @@ def parts(experiment):
 
 
 def overlaps(a, b):
+    if "project_out" in (a["op"], b["op"]):
+        return a["tensor"] == b["tensor"]
     return (
         a["tensor"] == b["tensor"]
         and a["start"] < b["start"] + b["count"]
@@ -88,12 +97,82 @@ def validate(edit, catalog):
     value = edit.get("value")
     if type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max:
         raise ValueError("Weight operation requires a finite value")
+    if edit.get("op") == "project_out":
+        shape = catalog[edit["tensor"]]["shape"]
+        if len(shape) != 2 or not 0 <= value <= 1:
+            raise ValueError("Projection requires a 2D tensor and a gain between 0 and 1")
+        for key in ("columns", "basis"):
+            indices = edit.get(key)
+            if (not isinstance(indices, list) or not 1 <= len(indices) <= 128
+                    or any(type(i) is not int or not 0 <= i < shape[1] for i in indices)
+                    or len(set(indices)) != len(indices) or shape[0] * len(indices) > 1048576):
+                raise ValueError(f"Invalid {key}. Select 1–128 distinct columns up to 1,048,576 values")
+        if start != 0 or count != shape[0] * len(edit["columns"]):
+            raise ValueError("Projection shape does not match the selected columns")
     if (
-        edit.get("op") not in ("scale", "add", "set")
+        edit.get("op") not in ("scale", "add", "set", "project_out")
         or not isinstance(edit.get("reason"), str)
         or not edit["reason"].strip()
     ):
-        raise ValueError("Specify add, scale or set and explain the intervention")
+        raise ValueError("Specify add, scale, set or project_out and explain the intervention")
+
+
+def prepare(edit, catalog):
+    keys = ["tensor", "start", "count", "op", "value", "reason"]
+    if isinstance(edit, dict) and edit.get("op") == "project_out":
+        name = edit.get("tensor")
+        if not isinstance(name, str) or name not in catalog or not isinstance(edit.get("columns"), list):
+            raise ValueError("Choose a matrix and list of columns")
+        shape = catalog[name]["shape"]
+        if len(shape) != 2:
+            raise ValueError("Choose a 2D matrix")
+        edit = dict(edit, start=0, count=shape[0] * len(edit["columns"]))
+        keys.extend(["columns", "basis"])
+    validate(edit, catalog)
+    return {k: edit[k] for k in keys}
+
+
+def location(edit):
+    if edit["op"] == "project_out":
+        return f"columns {edit['columns']} · basis {edit['basis']}"
+    return f"[{edit['start']}:{edit['start'] + edit['count']}]"
+
+
+def project(selected, basis, gain):
+    """Same ordered FP64 reduction on the worker for rehearsal and checkpoint writing."""
+    # Advanced indexing on a memory map can give Fortran strides, while a
+    # gathered parameter is row-major. Keep NumPy's reduction order identical.
+    x = np.ascontiguousarray(selected, dtype=np.float64)
+    u = np.ascontiguousarray(basis, dtype=np.float64).mean(axis=1, keepdims=True)
+    length = math.sqrt(float((u * u).sum()))
+    if not np.isfinite(length) or length == 0:
+        raise ValueError("Projection basis has no finite nonzero mean direction")
+    u /= length
+    result = x - gain * u * (u * x).sum(axis=0, keepdims=True)
+    if not np.isfinite(result).all():
+        raise ValueError("Projection produced nonfinite values")
+    return result
+
+
+def projection_hash(before, after):
+    digest = hashlib.sha256(before.tobytes())
+    digest.update(after.tobytes())
+    return digest.hexdigest()
+
+
+def projected(path, edit, mode):
+    offset, meta = header(path)
+    validate(edit, meta)
+    entry = meta[edit["tensor"]]
+    matrix = np.memmap(path, mode=mode, dtype=DTYPES[entry["dtype"]],
+                       offset=offset + entry["data_offsets"][0], shape=tuple(entry["shape"]))
+    selected = matrix[:, edit["columns"]]
+    result = project(selected, matrix[:, edit["basis"]], edit["value"]).astype(matrix.dtype)
+    if not np.isfinite(result.astype(float)).all():
+        raise ValueError("Projection overflows the checkpoint dtype")
+    if "expected_projection" in edit and projection_hash(selected, result) != edit["expected_projection"]:
+        raise ValueError("Projected values differ from the validated trial. Check the checkpoint and model dtype.")
+    return matrix, selected, result
 
 
 def sample_slice(path, tensor, start, count):
@@ -131,6 +210,10 @@ def preview(files, catalog, edits):
         validate(edit, catalog)
         tensor, start = edit["tensor"], edit["start"]
         entry = catalog[tensor]
+        if edit["op"] == "project_out":
+            _, old, new = projected(files[entry["file"]], edit, "r")
+            yield old.ravel()[:4].astype(float).tolist(), new.ravel()[:4].astype(float).tolist()
+            continue
         count = min(4, edit["count"])
         values = np.array(sample_slice(files[entry["file"]], tensor, start, count), dtype=np.float64)
         positions = np.arange(start, start + count)
@@ -148,6 +231,16 @@ def preview(files, catalog, edits):
 
 
 def apply(path, edit, device="cpu"):
+    if edit["op"] == "project_out":
+        matrix, old, new = projected(path, edit, "r+")
+        delta = new.astype(float) - old.astype(float)
+        matrix[:, edit["columns"]] = new
+        matrix.flush()
+        return dict(changed=int(np.count_nonzero(delta)), max_abs_delta=float(np.abs(delta).max()),
+                    l2_delta=float(np.linalg.norm(delta)), before=old.ravel()[:4].astype(float).tolist(),
+                    after=new.ravel()[:4].astype(float).tolist(),
+                    before_sha256=hashlib.sha256(old.tobytes()).hexdigest(),
+                    after_sha256=hashlib.sha256(new.tobytes()).hexdigest(), file_sha256=file_hash(path))
     offset, meta = header(path)
     validate(edit, meta)
     entry = meta[edit["tensor"]]

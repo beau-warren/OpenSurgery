@@ -2,7 +2,7 @@
 
 import secrets
 
-from . import investigation
+from . import cloud, investigation
 
 
 def prepare(engine, goal, excluded, ui):
@@ -36,8 +36,85 @@ def remaining(check):
     return 2 * len(check["pairs"]) - len(check["results"])
 
 
+def identity_for(edit):
+    if edit["op"] == "project_out":
+        return dict(edit, value=0.0, reason="identity control")
+    return dict(edit, op="scale", value=1.0, reason="identity control")
+
+
+def stable_block(original, unchanged, trial, restored):
+    return (
+        unchanged["changed_weights"] == 0
+        and not any(unchanged["max_abs_logit_delta"])
+        and cloud.matches(original, unchanged)
+        and cloud.matches(original, restored)
+        and (
+            trial["changed_weights"] > 0
+            or (
+                not any(trial["max_abs_logit_delta"]) and cloud.matches(original, trial)
+            )
+        )
+    )
+
+
+def reproducible(check):
+    if "controls" not in check:
+        return check.get("protocol") != 2
+    return (
+        len(check["controls"]) == 2
+        and len(check["results"]) == 4
+        and check["results"][1].get("projection_hashes")
+        == check["results"][3].get("projection_hashes")
+        and all(
+            c["stable"]
+            and stable_block(
+                check["results"][2 * i],
+                c["identity"],
+                check["results"][2 * i + 1],
+                c["restored"],
+            )
+            for i, c in enumerate(check["controls"])
+        )
+    )
+
+
 def compare(check, measure, persist, ui):
-    experiment = investigation.combined([{"edit": edit} for edit in check["candidate"]["edits"]])
+    experiment = investigation.combined(
+        [{"edit": edit} for edit in check["candidate"]["edits"]]
+    )
+    if isinstance(measure, cloud.Measurements) and measure.protocol == 2:
+        check["protocol"] = 2
+        check.setdefault("controls", [])
+        if len(check["results"]) != len(check["controls"]) * 2:
+            check.update(results=[], controls=[])
+        # Commit only complete four-pass blocks. On resume repeat any interrupted block.
+        while remaining(check) and not ui.paused.is_set():
+            i = len(check["controls"])
+            pair = check["pairs"][i]
+            prompts = [pair["prompt"], pair["control"]]
+            identity = investigation.combined(
+                [{"edit": identity_for(e)} for e in check["candidate"]["edits"]]
+            )
+            ui.say(
+                f"Validation pair {i + 1} of 2 · baseline, identity, temporary edits, restoration"
+            )
+            original = measure.serial(prompts, None)
+            if ui.paused.is_set():
+                return
+            unchanged = measure.serial(prompts, identity)
+            if ui.paused.is_set():
+                return
+            trial = measure.serial(prompts, experiment)
+            if ui.paused.is_set():
+                return
+            restored = measure.serial(prompts, None)
+            stable = stable_block(original, unchanged, trial, restored)
+            check["controls"].append(
+                dict(identity=unchanged, restored=restored, stable=stable)
+            )
+            check["results"].extend([original, trial])
+            persist()
+        return
     while remaining(check):
         if ui.paused.is_set():
             return
@@ -47,7 +124,11 @@ def compare(check, measure, persist, ui):
         ui.say(f"Validation pair {i + 1} of 2 · {phase}")
         # Fix the batch size for both sides to avoid padding or precision changes
         # confounding the validation if GPU headroom changes between passes.
-        result = measure([pair["prompt"], pair["control"]], experiment if trial else None, serial=True)
+        result = measure(
+            [pair["prompt"], pair["control"]],
+            experiment if trial else None,
+            serial=True,
+        )
         check["results"].append(result)
         persist()
 
@@ -64,7 +145,10 @@ def grades(reply):
         raise ValueError("Return a grades list with one result per pair, in order")
     rows = []
     for grade in results:
-        row = {k: investigation.text_field(grade, k) for k in ("target", "control", "reason")}
+        row = {
+            k: investigation.text_field(grade, k)
+            for k in ("target", "control", "reason")
+        }
         if any(row[k] not in ("A", "B", "tie") for k in ("target", "control")):
             raise ValueError("Choose A, B or tie for each answer")
         rows.append(row)
@@ -73,6 +157,17 @@ def grades(reply):
 
 def assess(engine, goal, check, ui):
     """Only the local harness knows which side contained the intervention."""
+    if not reproducible(check):
+        reason = "Validation blocked. Identity or restoration checks failed to reproduce the baseline."
+        check.update(
+            passed=False,
+            summary=reason,
+            grades=[
+                dict(target="tie", control="tie", reason=reason) for _ in check["pairs"]
+            ],
+        )
+        ui.say(reason)
+        return
     blinded = []
     for pair, original, trial, side in comparisons(check):
         left, right = (trial, original) if side == "A" else (original, trial)
@@ -98,9 +193,15 @@ def assess(engine, goal, check, ui):
         stage="blinded review",
     )
     wins = losses = 0
-    for (_, original, trial, side), grade in zip(comparisons(check), verdicts, strict=True):
+    for (_, original, trial, side), grade in zip(
+        comparisons(check), verdicts, strict=True
+    ):
         before, after = original["answers"], trial["answers"]
-        wins += int(trial["changed_weights"] > 0 and before[0] != after[0] and grade["target"] == side)
+        wins += int(
+            trial["changed_weights"] > 0
+            and before[0] != after[0]
+            and grade["target"] == side
+        )
         losses += int(before[1] != after[1] and grade["control"] not in ("tie", side))
     passed = wins == 2 and losses == 0
     status = "passed" if passed else "failed"
@@ -114,6 +215,16 @@ def assess(engine, goal, check, ui):
 def decision(check):
     candidate = check["candidate"]
     plan = dict(candidate, evidence=candidate["evidence"] + "\n" + check["summary"])
-    if not check["passed"]:
-        plan.update(edits=[], stop_reason=check["summary"] + " Investigate an alternative.")
+    if not check["passed"] or not reproducible(check):
+        plan.update(
+            edits=[], stop_reason=check["summary"] + " Investigate an alternative."
+        )
+    elif check.get("controls"):
+        hashes = check["results"][1].get("projection_hashes", {})
+        plan["edits"] = [
+            dict(e, expected_projection=hashes[e["tensor"]])
+            if e["op"] == "project_out"
+            else e
+            for e in candidate["edits"]
+        ]
     return plan

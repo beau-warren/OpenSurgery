@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 from . import hub, investigation, regions, research, weights
-from .cloud import Remote, final_answer, rental
+from .cloud import Measurements, Remote, final_answer, rental
 from .storage import read, save, write_file
 from .surgeon import mode_label
 
@@ -280,7 +280,8 @@ def replay(session, state, source, remote, ui):
                 ui.say(f"Replaying target and control {index + 1} of {len(pairs)} after edits")
                 before = source["results"][index]["baseline"]
                 prompts = [pair["prompt"], pair["control"]]
-                after = measure(prompts, None)
+                strict = isinstance(measure, Measurements) and measure.protocol == 2
+                after = (measure.serial if strict else measure)(prompts, None)
                 for i, role in enumerate(("target", "control")):
                     cases.append(
                         dict(
@@ -470,7 +471,7 @@ def audit_report(session, state):
         rows.extend(
             [
                 f"### {idx}. `{e['tensor']}`\n",
-                f"Flat slice [{e['start']}, {e['start'] + e['count']}) · {e['op']} {e['value']} · {e['reason']}\n",
+                f"{weights.location(e)} · {e['op']} {e['value']} · {e['reason']}\n",
                 f"{a['changed']} elements changed · L2 delta {a['l2_delta']:.6g} · max absolute delta {a['max_abs_delta']:.6g}\n",
                 f"Sample before `{a['before']}` · after `{a['after']}`\n",
                 f"Output shard SHA-256 `{a['file_sha256']}`\n",
@@ -513,6 +514,14 @@ def audit_report(session, state):
             for i, row in enumerate(record["results"], 1):
                 rows.append(f"Pair {i} · {plan['pairs'][i - 1]['rubric']}\n")
                 baseline = row["baseline"]
+                if patch := row.get("patch"):
+                    if "unavailable" in patch:
+                        rows.append(f"- Patch unavailable · {patch['unavailable']}")
+                    else:
+                        left, right = patch["directions"]
+                        rows.append(f"- {patch['projection']} {patch['kind']} {patch['index']} · "
+                                    f"token margin {patch['labels']} · target shift {left['delta']:+.5g} "
+                                    f"· control shift {right['delta']:+.5g}")
                 if source := baseline.get("reused_from"):
                     rows.append(f"- Baseline reused from round {source}")
                 for c in baseline.get("shortlist", baseline["candidates"]):

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from . import gemini, regions, team
 from .investigation import ask_with_inspection, checked_reply, measured_tensors
 from .storage import HOME, read, save
-from .weights import MAX_SLICE, overlaps, validate
+from .weights import MAX_SLICE, overlaps, prepare
 
 PROVIDERS = {
     "OpenAI": ("OPENAI_API_KEY", "https://api.openai.com/v1"),
@@ -497,7 +497,7 @@ class Surgeon:
         )
         if state.get("automatic_research"):
             instruction += (
-                f" Propose disjoint slices of at most {MAX_SLICE} weights per edit. The harness "
+                f" Propose disjoint flat slices of up to {MAX_SLICE} weights or column projections. The harness "
                 "will independently test your exact edits together on fresh pairs before approval. "
                 " When edits is empty, include next_test describing a distinct follow-up experiment, "
                 "candidate coordinates and controls. If this approach failed, explain why and "
@@ -522,10 +522,10 @@ class Surgeon:
             if not isinstance(plan.get(field), str) or not plan[field].strip():
                 raise ValueError(f"The {field} field must contain text, even when edits is empty.")
         for index, edit in enumerate(plan["edits"]):
-            validate(edit, selected)
-            if automatic and (
-                edit["count"] > MAX_SLICE
-                or any(overlaps(edit, prior) for prior in plan["edits"][:index])
+            edit = plan["edits"][index] = prepare(edit, selected)
+            if (automatic and edit["op"] != "project_out" and edit["count"] > MAX_SLICE) or any(
+                overlaps(edit, prior) and (automatic or "project_out" in (edit["op"], prior["op"]))
+                for prior in plan["edits"][:index]
             ):
                 raise ValueError(f"Choose disjoint validation slices of at most {MAX_SLICE} weights each")
         decision = dict(
