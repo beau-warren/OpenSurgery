@@ -7,15 +7,18 @@ from html import escape
 from . import investigation, validation
 from .storage import write_file
 from .surgeon import mode_label
+from .terminal import ACTIVITY, PATIENT, SURGEON, transcript_text
 
 
-def describe_edit(edit, index):
+def edit_operation(edit, index):
     start, count = edit["start"], edit["count"]
     positions = str(start) if count == 1 else f"{start}–{start + count - 1}"
     action = {"scale": "multiply by", "add": "add", "set": "set to"}[edit["op"]]
-    return (
-        f"{index}. {edit['tensor']} [{positions}] · {action} {edit['value']}\nReason · {edit['reason']}"
-    )
+    return f"{index}. {edit['tensor']} [{positions}] · {action} {edit['value']}"
+
+
+def describe_edit(edit, index):
+    return f"{edit_operation(edit, index)}\nReason · {edit['reason']}"
 
 
 def totals(rounds, steps):
@@ -39,43 +42,58 @@ def response_counts(cases):
     return " · ".join(counts)
 
 
-def explain(state, verdict, grades, rounds, cases):
+def explain(state, verdict, grades, rounds, cases, *, say=None):
     plan = state.get("plan") or {}
     rows = [
-        "RESEARCH SUMMARY",
-        "Goal · " + state["goal"],
-        " → ".join(f"{label} {n}" for label, n in totals(rounds, state["steps"])),
-        "Findings · " + (verdict.get("evidence") or plan.get("evidence") or "Awaiting measurements."),
+        (ACTIVITY, "RESEARCH SUMMARY"),
+        (ACTIVITY, "Goal · " + state["goal"]),
+        (ACTIVITY, " → ".join(f"{label} {n}" for label, n in totals(rounds, state["steps"]))),
     ]
+    evidence = verdict.get("evidence") or plan.get("evidence")
+    rows.append(
+        (SURGEON if evidence else ACTIVITY, "Findings · " + (evidence or "Awaiting measurements."))
+    )
     if verdict.get("components"):
-        rows.append("Where · " + verdict["components"])
+        rows.append((SURGEON, "Where · " + verdict["components"]))
     if plan.get("stop_reason"):
-        rows.append("Reason to stop · " + plan["stop_reason"])
+        rows.append((SURGEON, "Reason to stop · " + plan["stop_reason"]))
     if cases:
-        rows.append(response_counts(cases))
+        rows.append((ACTIVITY, response_counts(cases)))
         example = next((c for c in cases if c["edited"] != c["original"]), cases[0])
         rows.extend(
             [
-                f"Pair {example['pair']} · {example['role']} · {example['prompt']}",
-                "Before · " + example["original"],
-                "After · " + example["edited"],
+                (SURGEON, f"Pair {example['pair']} · {example['role']} · {example['prompt']}"),
+                (PATIENT, "Before · " + example["original"]),
+                (PATIENT, "After · " + example["edited"]),
             ]
         )
     for i, step in enumerate(state["steps"], 1):
         audit = step["audit"]
-        rows.append(describe_edit(step["edit"], i))
-        rows.append(f"{audit['changed']} weights changed · sample {audit['before']} → {audit['after']}")
+        rows.append((ACTIVITY, edit_operation(step["edit"], i)))
+        rows.append((SURGEON, "Reason · " + step["edit"]["reason"]))
+        rows.append(
+            (
+                ACTIVITY,
+                f"{audit['changed']} weights changed · sample {audit['before']} → {audit['after']}",
+            )
+        )
     rows.extend(
-        f"{key.title()} · {item['cases']} graded · {item['original']:.2f} → {item['edited']:.2f} out of 4"
+        (
+            ACTIVITY,
+            f"{key.title()} · {item['cases']} graded · {item['original']:.2f} → {item['edited']:.2f} out of 4",
+        )
         for key, item in grades.items()
     )
     if not grades:
         rows.append(
-            "No graded comparison on unseen prompts. Any improvement in behavior is unverified."
+            (
+                ACTIVITY,
+                "No graded comparison on unseen prompts. Any improvement in behavior is unverified.",
+            )
         )
     if verdict.get("safety"):
-        rows.append("Risks · " + verdict["safety"])
-    return "\n".join(rows)
+        rows.append((SURGEON, "Risks · " + verdict["safety"]))
+    return transcript_text(rows, say)
 
 
 def differences(before, after):

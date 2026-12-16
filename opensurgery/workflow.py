@@ -438,13 +438,14 @@ def analysis(session, state):
     return {}
 
 
-def research_summary(session, state):
+def research_summary(session, state, *, say=None):
     return research.explain(
         state,
         analysis(session, state),
         grade_summary(session, state),
         read(session / "investigations.json", []),
         replayed(session, state).get("cases", []),
+        say=say,
     )
 
 

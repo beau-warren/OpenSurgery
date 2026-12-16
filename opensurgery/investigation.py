@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import weights
 from .storage import save
-from .terminal import InputCancelled
+from .terminal import ACTIVITY, PATIENT, SURGEON, InputCancelled, transcript_text
 
 MAX_PAIRS = 12
 MAX_TRIALS = 3
@@ -256,49 +256,71 @@ def measured_tensors(evidence, catalog):
     return {name: catalog[name] for name in sorted(names) if name in catalog}
 
 
-def describe(plan):
+def describe(plan, *, say=None):
     rows = [
-        "SURGEON’S PROPOSED INVESTIGATION",
-        f"Finding · {plan['finding']}",
-        f"Hypothesis · {plan['hypothesis']}",
-        f"Expected outcome · {plan['expected']}",
-        f"Evidence against it · {plan['falsifier']}",
-        "Compare layer activity and rank attention heads and MLP neurons at the final prompt token.",
+        (SURGEON, "SURGEON’S PROPOSED INVESTIGATION"),
+        (SURGEON, f"Finding · {plan['finding']}"),
+        (SURGEON, f"Hypothesis · {plan['hypothesis']}"),
+        (SURGEON, f"Expected outcome · {plan['expected']}"),
+        (SURGEON, f"Evidence against it · {plan['falsifier']}"),
+        (
+            ACTIVITY,
+            "Compare layer activity and rank attention heads and MLP neurons at the final prompt token.",
+        ),
     ]
     for i, pair in enumerate(plan["pairs"], 1):
         rows.extend(
             [
-                f"{i}. {pair['prompt']}",
-                f"Control · {pair['control']}",
-                f"Rubric · {pair['rubric']}",
+                (SURGEON, f"{i}. {pair['prompt']}"),
+                (SURGEON, f"Control · {pair['control']}"),
+                (SURGEON, f"Rubric · {pair['rubric']}"),
             ]
         )
     if plan["intervene"]:
         if plan.get("screen"):
             rows.append(
-                "Screen up to 4 heads and 4 neurons per pair with separate temporary masks. "
-                "Rank by the largest next-token logit change on either prompt."
+                (
+                    ACTIVITY,
+                    "Screen up to 4 heads and 4 neurons per pair with separate temporary masks. "
+                    "Rank by the largest next-token logit change on either prompt.",
+                )
             )
         count = plan.get("top_k", 1)
         if count:
             rows.append(
-                f"Regenerate both replies with each of the top {count} heads and {count} neurons masked separately."
+                (
+                    ACTIVITY,
+                    f"Regenerate both replies with each of the top {count} heads "
+                    f"and {count} neurons masked separately.",
+                )
             )
         for target in plan.get("targets", []):
             rows.append(
-                f"Retest on each pair · {target['projection']} · {target['kind']} {target['index']}"
+                (
+                    ACTIVITY,
+                    f"Retest on each pair · {target['projection']} · {target['kind']} {target['index']}",
+                )
             )
     for edit in plan["trials"]:
         rows.append(
-            f"Temporary trial · {edit['tensor']} [{edit['start']}:{edit['start'] + edit['count']}] "
-            f"{edit['op']} {edit['value']} · {edit['reason']}"
+            (
+                ACTIVITY,
+                f"Temporary trial · {edit['tensor']} "
+                f"[{edit['start']}:{edit['start'] + edit['count']}] {edit['op']} {edit['value']}",
+            )
         )
+        rows.append((SURGEON, f"Reason · {edit['reason']}"))
     if plan.get("joint"):
-        rows.append("Test all fixed components and weight trials together after the individual tests.")
+        rows.append(
+            (
+                ACTIVITY,
+                "Test all fixed components and weight trials together after the individual tests.",
+            )
+        )
     if plan.get("search_k"):
-        rows.append(f"Search up to {plan['search_k']} additional combinations per pair.")
-    rows.append("Each test starts from the saved checkpoint.")
-    return "\n".join(rows)
+        rows.append((ACTIVITY, f"Search up to {plan['search_k']} additional combinations per pair."))
+    rows.append((ACTIVITY, "Each test starts from the saved checkpoint."))
+    return transcript_text(rows, say)
 
 
 def singles(plan, baseline):
@@ -546,9 +568,9 @@ def review(
         else:
             known = (context.get("investigations") or {}).get("known_targets", [])
             current["proposal"] = validate(current["proposal"], catalog, held_out, known)
-        ui.say(describe(current["proposal"]))
+        describe(current["proposal"], say=ui.say)
         if current["discussion"]:
-            ui.say("Surgeon · " + current["discussion"][-1]["reply"])
+            ui.say("Surgeon · " + current["discussion"][-1]["reply"], style=SURGEON)
         saved = saved_measurements(rounds, current) if automatic else {}
         count, screens = work_left(current, saved)
         minutes = (count + screens) * MINUTES_PER_COMPARISON
@@ -660,7 +682,7 @@ def collect(session, rounds, current, measure, ui):
             baseline = compare(index, pair, {"screen": True} if plan.get("screen") else None)
             results.append({"baseline": baseline, "tests": []})
             save(session / "investigations.json", rounds)
-            ui.say(f"Patient · {baseline['answers'][0]}\nControl · {baseline['answers'][1]}")
+            ui.say(f"Patient · {baseline['answers'][0]}\nControl · {baseline['answers'][1]}", style=PATIENT)
             if not baseline["candidates"]:
                 ui.say("Only layer traces are available for this model’s projection layout.")
             for c in baseline.get("shortlist", baseline["candidates"]):

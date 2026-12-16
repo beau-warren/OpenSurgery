@@ -30,6 +30,9 @@ from .menu import ChoiceMenu, menu_label
 
 IDLE_WARNING = 30 * 60
 IDLE_SHUTDOWN = 60 * 60
+ACTIVITY = "class:activity"
+SURGEON = "class:surgeon"
+PATIENT = "class:patient"
 LOGO = r"""
   ___  ____  _____ _   _ ____  _   _ ____   ____ _____ ______   __
  / _ \|  _ \| ____| \ | / ___|| | | |  _ \ / ___| ____|  _ \ \ / /
@@ -118,9 +121,33 @@ class InputCancelled(ValueError):
     pass
 
 
+def transcript_text(rows, say=None):
+    """Keep plain text available for callers outside the terminal."""
+    if say is not None:
+        for style, text in rows:
+            say(text, style=style)
+    return "\n".join(text for _, text in rows)
+
+
+def wrap_transcript(line, width):
+    """Break on words, then fit wide characters into the available terminal cells."""
+    for part in textwrap.wrap(line, width) or [""]:
+        if get_cwidth(part) <= width:
+            yield part
+            continue
+        start = used = 0
+        for i, char in enumerate(part):
+            cells = get_cwidth(char)
+            if used + cells > width:
+                yield part[start:i]
+                start, used = i, 0
+            used += cells
+        yield part[start:]
+
+
 class Transcript(FormattedTextControl):
     def __init__(self, terminal):
-        super().__init__(terminal.visible)
+        super().__init__(lambda: terminal.visible(fill=True))
         self.terminal = terminal
 
     def mouse_handler(self, event):
@@ -337,6 +364,9 @@ class Terminal:
             style=Style.from_dict(
                 {
                     "": "bg:#292d30 #ebe9df",
+                    "activity": "bg:#d2d7da #000000",
+                    "surgeon": "bg:#292d30 #ffffff",
+                    "patient": "bg:#292d30 #ff6262",
                     "header": "bg:#000000 #f6f2e6 bold",
                     "title-shadow": "#af0000 nobold",
                     "edge": "bg:#181a1c #697074",
@@ -568,20 +598,26 @@ class Terminal:
             lines = self.lines[self.wrapped_count :]
         before = len(self.wrapped)
         for style, line in lines:
-            self.wrapped.extend((style, part) for part in textwrap.wrap(line, width) or [""])
+            self.wrapped.extend((style, part) for part in wrap_transcript(line, width))
         if before and self.scroll:
             self.scroll += len(self.wrapped) - before
         self.wrapped_count += len(lines)
 
-    def visible(self):
+    def visible(self, *, fill=False):
         self.wrap_output()
         height = self.transcript_height()
         self.scroll = min(self.scroll, max(0, len(self.wrapped) - height))
         end = len(self.wrapped) - self.scroll
         rows = self.wrapped[max(0, end - height) : end]
-        return [(style, ("\n " if i else " ") + line) for i, (style, line) in enumerate(rows)]
+        fragments = []
+        for i, (style, line) in enumerate(rows):
+            # Extend the light background across the row only when painting the screen.
+            if fill and style == ACTIVITY:
+                line += " " * max(0, self.wrap_width + 1 - get_cwidth(line))
+            fragments.append((style, ("\n " if i else " ") + line))
+        return fragments
 
-    def say(self, message, *, style=""):
+    def say(self, message, *, style=ACTIVITY):
         with self.guard:
             self.lines.extend(
                 (style, "".join(ch if ch.isprintable() else " " for ch in line))

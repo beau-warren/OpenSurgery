@@ -26,7 +26,7 @@ from .storage import (
     set_key,
     write_file,
 )
-from .terminal import BLURB, IDLE_SHUTDOWN, MENU, InputCancelled, Terminal, status_rows
+from .terminal import BLURB, IDLE_SHUTDOWN, MENU, PATIENT, SURGEON, InputCancelled, Terminal, status_rows
 
 KEEP_GPU = "Pause and exit · keep GPU running"
 
@@ -808,38 +808,37 @@ class Workbench:
 
     def history(self):
         state = self.state()
-        rows = [f"Session history · {state['name']} · {state['status']}"]
+        self.ui.say(f"Session history · {state['name']} · {state['status']}")
         for interview in read(self.session / "baselines.json", []):
             questions = interview["questions"]
             answered = sum(bool(q.get("patient_answer")) for q in questions)
-            rows.append(f"Interview · {answered} of {len(questions)} questions answered")
+            self.ui.say(f"Interview · {answered} of {len(questions)} questions answered")
         for number, record in enumerate(read(self.session / "investigations.json", []), 1):
             results = record["results"]
             trials = sum(len(result["tests"]) for result in results)
-            rows.append(
+            self.ui.say(
                 f"Round {number} · {record['status']} · {len(results)} pairs · {trials} temporary tests"
             )
             reused = sum(
                 "reused_from" in result for row in results for result in [row["baseline"], *row["tests"]]
             )
             if reused:
-                rows.append(f"Measurements reused from earlier rounds · {reused}")
+                self.ui.say(f"Measurements reused from earlier rounds · {reused}")
             groups = sum("combine" in t["experiment"] for row in results for t in row["tests"])
             if groups:
-                rows.append(f"Combined interventions · {groups}")
+                self.ui.say(f"Combined interventions · {groups}")
             check = record.get("validation", {})
             if check and "summary" not in check:
-                rows.append(f"Fresh validation · {len(check.get('results', []))}/4 comparisons saved")
-            rows.append(record["proposal"]["hypothesis"])
+                self.ui.say(f"Fresh validation · {len(check.get('results', []))}/4 comparisons saved")
+            self.ui.say(record["proposal"]["hypothesis"], style=SURGEON)
             for batch, report in record.get("specialists", {}).items():
-                rows.append(f"Specialist reviews · batch {batch} · " + ", ".join(report["reviews"]))
+                self.ui.say(f"Specialist reviews · batch {batch} · " + ", ".join(report["reviews"]))
             if record.get("assessment"):
-                rows.append("Surgeon · " + record["assessment"]["evidence"])
-        rows.append(f"Committed edits · {len(state['steps'])}")
+                self.ui.say("Surgeon · " + record["assessment"]["evidence"], style=SURGEON)
+        self.ui.say(f"Committed edits · {len(state['steps'])}")
         for step in state["steps"]:
             edit = step["edit"]
-            rows.append(f"{edit['tensor']} · {edit['op']} · {edit['count']} weights at {edit['start']}")
-        self.ui.say("\n".join(rows))
+            self.ui.say(f"{edit['tensor']} · {edit['op']} · {edit['count']} weights at {edit['start']}")
 
     def resume(self):
         self.select_session()
@@ -1053,7 +1052,7 @@ class Workbench:
             f"Patient baseline · {len(pending)} of {len(run['questions'])} need a complete answer"
         )
         for question in pending:
-            self.ui.say(question["prompt"])
+            self.ui.say(question["prompt"], style=SURGEON)
         if self.ui.paused.is_set():
             raise InputCancelled("Baseline paused")
         with self.rental_scope(state):
@@ -1079,7 +1078,8 @@ class Workbench:
                             continue
                         q["finish_reason"] = "stop"
                         save(path, runs)
-                        self.ui.say(f"{q['prompt']}\nPatient · {q['patient_answer']}")
+                        self.ui.say(q["prompt"], style=SURGEON)
+                        self.ui.say(f"Patient · {q['patient_answer']}", style=PATIENT)
                     if incomplete:
                         raise ValueError(incomplete + " Completed replies in this batch are saved.")
             state["mode"] = "Surgeon review"
@@ -1220,14 +1220,14 @@ class Workbench:
             current.update(status="reviewed", assessment=proposal, reviewer=state["surgeon"])
             save(path, rounds)
             workflow.audit_report(self.session, state)
-            self.ui.say("Surgeon assessment · " + proposal["evidence"])
+            self.ui.say("Surgeon assessment · " + proposal["evidence"], style=SURGEON)
             if proposal["edits"] or self.ui.paused.is_set():
                 return
             if automatic:
                 if proposal.get("stop_reason"):
-                    self.ui.say("Trying a different approach · " + proposal["stop_reason"])
+                    self.ui.say("Trying a different approach · " + proposal["stop_reason"], style=SURGEON)
                 elif proposal.get("next_test"):
-                    self.ui.say("Next experiment · " + proposal["next_test"])
+                    self.ui.say("Next experiment · " + proposal["next_test"], style=SURGEON)
                 continue
             while not self.ui.paused.is_set():
                 stop = "Pause session" if self.worker else "Finish for now"
@@ -1333,7 +1333,7 @@ class Workbench:
             dict(message=message, reply=answer, proposed_goal=None)
         )
         save(self.session / "session.json", state)
-        self.ui.say("Surgeon · " + answer)
+        self.ui.say("Surgeon · " + answer, style=SURGEON)
 
     def request_more_evidence(self, state):
         state.setdefault("plan_revisions", []).append(
@@ -1345,7 +1345,7 @@ class Workbench:
         while not self.ui.paused.is_set():
             if state["status"] == "Needs evidence":
                 if state.get("plan"):
-                    self.ui.say("More evidence needed · " + state["plan"]["evidence"])
+                    self.ui.say("More evidence needed · " + state["plan"]["evidence"], style=SURGEON)
                 self.investigate(state, self.engine(state), baseline, automatic=automatic)
                 if state["status"] == "Needs evidence" or self.ui.paused.is_set():
                     return
@@ -1377,15 +1377,14 @@ class Workbench:
                 "Surgeon consultation · examination complete\n"
                 f"Hypothesis · {plan['hypothesis']}\nFindings · {plan['evidence']}\n"
                 f"Confidence · {plan.get('confidence', 'Unspecified')}\n"
-                f"Risks · {plan.get('risks', 'Unassessed')}\n"
-                "Proposed checkpoint changes · flat positions counted from zero\n"
-                + "\n".join(
-                    f"{research.describe_edit(edit, i)}\nSample preview · {before} → {after}"
-                    for i, (edit, (before, after)) in enumerate(
-                        zip(remaining, previews, strict=True), 1
-                    )
-                )
+                f"Risks · {plan.get('risks', 'Unassessed')}",
+                style=SURGEON,
             )
+            self.ui.say("Proposed checkpoint changes · flat positions counted from zero")
+            for i, (edit, (before, after)) in enumerate(zip(remaining, previews, strict=True), 1):
+                self.ui.say(research.edit_operation(edit, i))
+                self.ui.say(f"Reason · {edit['reason']}", style=SURGEON)
+                self.ui.say(f"Sample preview · {before} → {after}")
             if source:
                 minutes += len(source["results"]) * investigation.MINUTES_PER_COMPARISON
                 self.ui.say(
@@ -1476,7 +1475,7 @@ class Workbench:
             )
             history = state.setdefault("surgeon_chat", [])
             if history:
-                self.ui.say("Last surgeon reply · " + history[-1]["reply"])
+                self.ui.say("Last surgeon reply · " + history[-1]["reply"], style=SURGEON)
             while message := self.ui.ask(
                 "Message your surgeon · /pivot <new direction> to preview a plan"
             ):
@@ -1519,9 +1518,9 @@ class Workbench:
                     raise ValueError("The surgeon returned an invalid proposed goal.")
                 history.append(dict(message=message, reply=answer["reply"], proposed_goal=direction))
                 save(self.session / "session.json", state)
-                self.ui.say(answer["reply"])
+                self.ui.say(answer["reply"], style=SURGEON)
                 if direction and direction.strip():
-                    self.ui.say("Proposed goal · " + direction)
+                    self.ui.say("Proposed goal · " + direction, style=SURGEON)
                     if (
                         self.pick("Change direction?", ["Continue chat", "Preview revised plan"])
                         == "Preview revised plan"
@@ -1545,8 +1544,9 @@ class Workbench:
             baseline=self.patient_baseline,
             on_download=self.update_download,
         )
-        self.ui.say(f"Revised goal · {direction}\nProposed remaining edits · {len(proposal['edits'])}")
-        self.ui.say(json.dumps(proposal, indent=2))
+        self.ui.say(f"Revised goal · {direction}", style=SURGEON)
+        self.ui.say(f"Proposed remaining edits · {len(proposal['edits'])}")
+        self.ui.say(json.dumps(proposal, indent=2), style=SURGEON)
         if (
             self.pick("Replace the remaining plan?", ["Keep current plan", "Adopt revised plan"])
             == "Adopt revised plan"
@@ -1572,7 +1572,7 @@ class Workbench:
             self.offer_upload(state)
 
     def show_summary(self, state):
-        self.ui.say(workflow.research_summary(self.session, state))
+        workflow.research_summary(self.session, state, say=self.ui.say)
         self.ui.say(
             f"Visual report · {self.session / 'research.html'}\nFull audit · {self.session / 'report.md'}"
         )
@@ -1638,7 +1638,7 @@ class Workbench:
                         msg = self.ui.ask("Patient message · Enter to finish")
                         if not msg or self.ui.paused.is_set():
                             break
-                        self.ui.say(answer(msg))
+                        self.ui.say(answer(msg), style=PATIENT)
             elif self.evaluate_staged(state) and self.follow_up(state):
                 self.consult(state, None)
 
@@ -1693,7 +1693,8 @@ class Workbench:
             self.ui.say(
                 f"Surgeon review · {findings['evidence']}\n"
                 f"Generalization · {findings['generalization']}\n"
-                f"Capabilities · {findings['capabilities']}\nSafety · {findings['safety']}"
+                f"Capabilities · {findings['capabilities']}\nSafety · {findings['safety']}",
+                style=SURGEON,
             )
             choices = [
                 "Finish review",

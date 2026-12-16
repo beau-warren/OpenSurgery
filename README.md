@@ -33,6 +33,8 @@ Press Enter to skip optional credentials during setup. Type `/` or `\` to browse
 
 Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to the start and End returns to live output. New messages leave your position alone while you read. Use F2 to switch between mouse navigation and native terminal selection for copying. Use `/history` for a summary of saved interviews, investigations and edits.
 
+The transcript shows the surgeon’s questions and explanations in white and the patient’s replies in red. Weight adjustments, measurements and general activity appear in black on light gray. Pause warnings stay bold red.
+
 | Setting | When to use it |
 | --- | --- |
 | `/surgeon` → `/subscriptions` | Sign in to a supported provider or enter your own surgeon API key. Choose a model with `/surgeon model`. |
