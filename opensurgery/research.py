@@ -19,11 +19,12 @@ def describe_edit(edit, index):
 
 def totals(rounds, steps):
     pairs = [row for r in rounds for row in r["results"]]
-    screens = sum("screen_delta" in c for row in pairs for c in row["baseline"].get("shortlist", []))
+    fresh = [row for row in pairs if "reused_from" not in row["baseline"]]
+    screens = sum("screen_delta" in c for row in fresh for c in row["baseline"].get("shortlist", []))
     return [
-        ("Prompt pairs", len(pairs)),
+        ("Prompt pairs", len(fresh)),
         ("Quick tests", screens),
-        ("Full reply tests", sum(len(row["tests"]) for row in pairs)),
+        ("Full reply tests", sum("reused_from" not in test for row in pairs for test in row["tests"])),
         ("Saved edits", len(steps)),
     ]
 
@@ -192,7 +193,7 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         (
             f'<div class="flow">{flow}</div><p class="caption">Figure 1. Session totals across all rounds. '
             "A quick test masks a single component and measures the immediate prediction. "
-            "A full test generates answers to both prompts.</p>"
+            "A full test generates answers to both prompts. Totals exclude reused measurements.</p>"
         ),
         (
             "<p>For matched prompts we compare activity at the final input token across layers. "
@@ -210,6 +211,11 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
             parts.append(f"<p>Design · {text(designer['model'])} · {mode_label(designer)}</p>")
         if reviewer := r.get("reviewer"):
             parts.append(f"<p>Review · {text(reviewer['model'])} · {mode_label(reviewer)}</p>")
+        for number, batch in r.get("specialists", {}).items():
+            parts.append(f"<details><summary>Specialist advice · batch {text(number)}</summary>")
+            for role, advice in batch["reviews"].items():
+                parts.append(f"<p><b>{text(role)}</b><br>{text(advice)}</p>")
+            parts.append("</details>")
         parts.extend(
             [
                 f"<small>Round {source} · Expected result</small><p>{text(proposal['expected'])}</p>",
@@ -217,6 +223,8 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
             ]
         )
         for i, row in enumerate(r["results"], 1):
+            if source_round := row["baseline"].get("reused_from"):
+                parts.append(f"<p>Pair {i} · baseline reused from round {text(source_round)}</p>")
             for test in row["tests"]:
                 exp = test["experiment"]
                 if "ablate" in exp:
@@ -228,6 +236,8 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
                         f"Temporary trial · {edit['tensor']} [{edit['start']}:{edit['start'] + edit['count']}] "
                         f"· {edit['op']} {edit['value']} · {test['changed_weights']} values changed and restored"
                     )
+                if source_round := test.get("reused_from"):
+                    label += f" · reused from round {source_round}"
                 delta = test["max_abs_logit_delta"]
                 changed = [
                     "changed" if a != b else "identical"

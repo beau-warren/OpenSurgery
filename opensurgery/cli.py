@@ -33,6 +33,7 @@ class Workbench:
         self.ui = ui
         self.session = None
         self.agents = None
+        self.specialists = None
         self.download = None
         self.upload_percent = None
         self.rental_stack = None
@@ -75,7 +76,14 @@ class Workbench:
         if selected.get("reasoning_effort") == "ultra":
             agents = [("", "\n Agents  ")]
             counts = self.agents
-            if counts is None:
+            specialists = self.specialists
+            if specialists is not None:
+                active, done = specialists
+                agents.append((
+                    "ansibrightgreen",
+                    f"Specialists  {active} active  ·  {done}/{surgeon.TEAM_LIMIT} reviews saved",
+                ))
+            elif counts is None:
                 agents.append(("", "Idle"))
             else:
                 active, total = counts
@@ -104,6 +112,10 @@ class Workbench:
             total = previous[1]
             label = "reviewer" if total == 1 else "reviewers"
             self.ui.say(f"Ultra · the lead spawned {total} {label} during this request.")
+
+    def update_specialists(self, counts):
+        self.specialists = counts
+        self.ui.app.invalidate()
 
     def update_download(self, progress):
         self.download = progress
@@ -497,8 +509,8 @@ class Workbench:
         single, team = "Single surgeon", "Ultra · lead surgeon with subagents"
         if "ultra" in levels:
             self.ui.say(
-                "Single surgeon works alone. Ultra can delegate analysis to up to "
-                f"{surgeon.TEAM_LIMIT} reviewers at once and may use more of your subscription. "
+                "Single surgeon works alone. Ultra sends each batch of complete experiment results to "
+                f"{surgeon.TEAM_LIMIT} parallel specialists. Each review uses your subscription. "
                 "You still approve all checkpoint edits."
             )
             choice = self.pick(
@@ -721,7 +733,14 @@ class Workbench:
             rows.append(
                 f"Round {number} · {record['status']} · {len(results)} pairs · {trials} temporary tests"
             )
+            reused = sum(
+                "reused_from" in result for row in results for result in [row["baseline"], *row["tests"]]
+            )
+            if reused:
+                rows.append(f"Measurements reused from earlier rounds · {reused}")
             rows.append(record["proposal"]["hypothesis"])
+            for batch, report in record.get("specialists", {}).items():
+                rows.append(f"Specialist reviews · batch {batch} · " + ", ".join(report["reviews"]))
             if record.get("assessment"):
                 rows.append("Surgeon · " + record["assessment"]["evidence"])
         rows.append(f"Committed edits · {len(state['steps'])}")
@@ -935,20 +954,20 @@ class Workbench:
             )
             if not current or self.ui.paused.is_set():
                 return
-            count = investigation.remaining(current)
-            if count:
-                remote = self.staged_worker(
-                    state, "investigation", investigation.estimated_minutes(current)
-                )
-                if remote is None:
-                    self.ui.say("Plan saved. Use /investigate to review it again.")
-                    return
-                current["rentals"].append(self.quote)
-                save(path, rounds)
-                state["mode"] = "Investigation"
-                save(self.session / "session.json", state)
-                if measure is None:
-                    measure = resources.enter_context(remote.investigation())
+            if investigation.remaining(current):
+                saved = investigation.saved_measurements(rounds, current) if automatic else {}
+                minutes = investigation.estimated_minutes(current, saved)
+                if minutes:
+                    remote = self.staged_worker(state, "investigation", minutes)
+                    if remote is None:
+                        self.ui.say("Plan saved. Use /investigate to review it again.")
+                        return
+                    current["rentals"].append(self.quote)
+                    save(path, rounds)
+                    state["mode"] = "Investigation"
+                    save(self.session / "session.json", state)
+                    if measure is None:
+                        measure = resources.enter_context(remote.investigation())
                 investigation.collect(self.session, rounds, current, measure, self.ui)
                 state["mode"] = "Surgeon review"
                 save(self.session / "session.json", state)
@@ -960,6 +979,12 @@ class Workbench:
             save(path, rounds)
             if self.ui.paused.is_set():
                 return
+            if state["surgeon"].get("reasoning_effort") == "ultra":
+                investigation.specialist_review(
+                    self.session, rounds, current, engine, self.ui, self.update_specialists
+                )
+                if self.ui.paused.is_set():
+                    return
             self.ui.say("Measurements saved. The surgeon is reviewing the results…")
             planning = dict(
                 state,

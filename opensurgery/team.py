@@ -1,4 +1,4 @@
-"""One private Open Interpreter stdio server per Ultra request.
+"""One private Open Interpreter stdio server per Ultra request or specialist batch.
 
 The exec JSON stream omits subAgentActivity on some models. The server emits
 both the lead's activity items and individual reviewer turn notifications.
@@ -6,6 +6,27 @@ both the lead's activity items and individual reviewer turn notifications.
 
 import asyncio
 import json
+
+SPECIALISTS = {
+    "Behavioral analyst": (
+        "Score the actual baseline and intervention answers against each rubric, including "
+        "the controls. Identify changes in verdict versus wording and sensitivity to framing."
+    ),
+    "Mechanistic researcher": (
+        "Compare traces, masked heads, neurons and temporary weight trials across pairs. "
+        "Separate causal effects from correlations. Consider interactions across layers. "
+        "Identify supported candidates and failed mechanisms without inventing coordinates."
+    ),
+    "Experimental designer": (
+        "Propose the smallest new experiment distinguishing the strongest competing explanations. "
+        "Check previous tests, specify a matched control, falsifier and any reversible trial. "
+        "Avoid proposing a measurement already performed."
+    ),
+    "Independent reviewer": (
+        "Challenge the interpretation. Check for regressions, confounds, reused evidence, "
+        "missing controls and unsupported claims. Explain what would disprove the leading idea."
+    ),
+}
 
 
 class Reviewers:
@@ -49,7 +70,7 @@ class Reviewers:
                 self.notify(counts)
 
 
-async def exchange(process, cwd, model, prompt, notify):
+async def exchange(process, cwd, model, prompt, notify, *, specialists=False):
     async def send(**message):
         process.stdin.write((json.dumps(message) + "\n").encode())
         await process.stdin.drain()
@@ -62,8 +83,13 @@ async def exchange(process, cwd, model, prompt, notify):
             "capabilities": {"experimentalApi": True},
         },
     )
+    # One isolated thread per role. Only a lead can delegate further work.
+    work = prompt.items() if specialists else [("lead", prompt)]
+    requests = {2 + index * 2: entry for index, entry in enumerate(work)}
+    threads = {}
+    answers = {}
+    completed = {}
     reviewers = None
-    answer = None
     async for line in process.stdout:
         event = json.loads(line)
         method = event.get("method")
@@ -77,18 +103,20 @@ async def exchange(process, cwd, model, prompt, notify):
             await send(id=event["id"], error={"code": -32601, "message": "Unsupported request"})
         elif event.get("id") == 1:
             await send(method="initialized", params={})
-            await send(
-                id=2,
-                method="thread/start",
-                params={
-                    "model": model,
-                    "cwd": str(cwd),
-                    "approvalPolicy": "never",
-                    "sandbox": "read-only",
-                    "ephemeral": True,
-                },
-            )
-        elif event.get("id") == 2:
+            for request_id in requests:
+                await send(
+                    id=request_id,
+                    method="thread/start",
+                    params={
+                        "model": model,
+                        "cwd": str(cwd),
+                        "approvalPolicy": "never",
+                        "sandbox": "read-only",
+                        "ephemeral": True,
+                    },
+                )
+        elif event.get("id") in requests:
+            role, instructions = requests[event["id"]]
             result = event["result"]
             if (
                 result["model"] != model
@@ -98,32 +126,48 @@ async def exchange(process, cwd, model, prompt, notify):
                 or result["sandbox"].get("networkAccess")
             ):
                 raise ValueError("Open Interpreter could not start a private, read-only Ultra review.")
-            reviewers = Reviewers(result["thread"]["id"], notify)
+            thread = result["thread"]["id"]
+            if not thread or thread in threads or role in threads.values():
+                raise ValueError("Open Interpreter returned an invalid or duplicate reviewer thread.")
+            threads[thread] = role
+            if not specialists:
+                reviewers = Reviewers(thread, notify)
             await send(
-                id=3,
+                id=event["id"] + 1,
                 method="turn/start",
                 params={
-                    "threadId": reviewers.lead,
-                    "effort": "ultra",
-                    "input": [{"type": "text", "text": prompt}],
+                    "threadId": thread,
+                    **({} if specialists else {"effort": "ultra"}),
+                    "input": [{"type": "text", "text": instructions}],
                 },
             )
-        elif method and reviewers:
-            reviewers.observe(method, params)
-            if params.get("threadId") != reviewers.lead:
+        elif method and threads:
+            if reviewers:
+                reviewers.observe(method, params)
+            role = threads.get(params.get("threadId"))
+            if not role or role in completed:
                 continue
-            if method == "item/completed":
+            if method == "turn/started" and specialists:
+                notify((role, None))
+            elif method == "item/completed":
                 item = params["item"]
                 if item["type"] == "agentMessage" and item.get("phase") != "commentary":
-                    answer = item["text"]
+                    answers[role] = item["text"]
             elif method == "turn/completed":
-                if params["turn"]["status"] == "completed" and answer:
-                    return answer
-                break
+                if params["turn"]["status"] != "completed" or not answers.get(role, "").strip():
+                    if specialists:
+                        raise ValueError(f"{role} did not finish. Resume to complete the outstanding reviews.")
+                    break
+                if not specialists:
+                    return answers[role]
+                completed[role] = answers[role]
+                notify((role, answers[role]))
+                if len(completed) == len(requests):
+                    return completed
     raise ValueError("Ultra review ended without a final answer. Check the surgeon sign-in and model.")
 
 
-async def review(args, cwd, env, model, prompt, notify, timeout):
+async def review(args, cwd, env, model, prompt, notify, timeout, *, specialists=False):
     process = await asyncio.create_subprocess_exec(
         *args,
         cwd=cwd,
@@ -135,7 +179,7 @@ async def review(args, cwd, env, model, prompt, notify, timeout):
     )
     try:
         async with asyncio.timeout(timeout):
-            return await exchange(process, cwd, model, prompt, notify)
+            return await exchange(process, cwd, model, prompt, notify, specialists=specialists)
     except (
         KeyError,
         TypeError,

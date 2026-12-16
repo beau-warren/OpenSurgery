@@ -493,9 +493,14 @@ def audit_report(session, state):
                     f"Evidence against · {plan['falsifier']}\n",
                 ]
             )
+            for number, batch in record.get("specialists", {}).items():
+                roles = ", ".join(batch["reviews"])
+                rows.append(f"Specialist advice · batch {number} · {roles}\n")
             for i, row in enumerate(record["results"], 1):
                 rows.append(f"Pair {i} · {plan['pairs'][i - 1]['rubric']}\n")
                 baseline = row["baseline"]
+                if source := baseline.get("reused_from"):
+                    rows.append(f"- Baseline reused from round {source}")
                 for c in baseline.get("shortlist", baseline["candidates"]):
                     delta = c.get("screen_delta")
                     screen = (
@@ -518,6 +523,8 @@ def audit_report(session, state):
                             f"temporary trial on `{e['tensor']}` [{e['start']}:{e['start'] + e['count']}] "
                             f"· {e['op']} {e['value']} · {test['changed_weights']} values changed and restored"
                         )
+                    if source := test.get("reused_from"):
+                        operation += f" · reused from round {source}"
                     differences = test["max_abs_logit_delta"]
                     rows.append(
                         f"- {operation} · maximum absolute next-token logit change "
