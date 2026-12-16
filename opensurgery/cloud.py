@@ -423,10 +423,14 @@ def checked_comparison(result, experiment):
         raise ValueError("Patient returned an invalid comparison")
     if result.get("error"):
         raise ValueError(f"Patient experiment failed · {result['error']}")
-    replies = result.get("answers")
-    if not isinstance(replies, list) or len(replies) != 2:
-        raise ValueError("Patient returned an incomplete comparison")
-    answers = [checked_answer(reply) for reply in replies]
+    region = (experiment or {}).get("region")
+    if region is None:
+        replies = result.get("answers")
+        if not isinstance(replies, list) or len(replies) != 2:
+            raise ValueError("Patient returned an incomplete comparison")
+        answers = [checked_answer(reply) for reply in replies]
+    elif not region or not experiment.get("screen"):
+        raise ValueError("A regional scan requires an explicit screening scope")
 
     def magnitude(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
@@ -474,6 +478,10 @@ def checked_comparison(result, experiment):
         ):
             raise ValueError("Invalid activation candidate")
         if screening:
+            if region is not None and (
+                c["projection"] not in region or c["index"] in region[c["projection"]]
+            ):
+                raise ValueError("Screen returned an unassigned or previously tested component")
             delta = c.get("screen_delta")
             if not isinstance(delta, list) or len(delta) != 2 or not all(map(magnitude, delta)):
                 raise ValueError("Missing or invalid screening measurements")
@@ -482,10 +490,49 @@ def checked_comparison(result, experiment):
         seen.add(c["projection"])
         kinds.remove(c["kind"])
         best.setdefault(c["kind"], c)
+    if region is not None:
+        return {"shortlist": candidates}
     row = {"answers": answers, "layer_rms": traces, "candidates": list(best.values())}
     if "shortlist" in result:
         row["shortlist"] = candidates
     return row
+
+
+class Measurements:
+    """One loaded patient. Only immutable experiments share a generation batch."""
+
+    def __init__(self, request):
+        self.request = request
+
+    def __call__(self, prompts, experiment, *, serial=False):
+        payload = {"prompts": prompts, "experiment": experiment}
+        if serial:
+            payload["serial"] = True
+        return checked_comparison(self.request(payload), experiment)
+
+    def parallel(self, tasks):
+        from . import weights
+
+        if any(
+            t and not t.get("screen") and any("edit" in p for p in weights.parts(t)) for _, t in tasks
+        ):
+            raise ValueError("Weight changes must run in isolation")
+        result = self.request(
+            {"parallel_masks": [{"prompts": prompts, "experiment": test} for prompts, test in tasks]}
+        )
+        if not isinstance(result, dict) or result.get("error"):
+            detail = result.get("error") if isinstance(result, dict) else "invalid response"
+            raise ValueError(f"Patient batch failed · {detail}")
+        rows, sizes = result.get("results"), result.get("sizes")
+        if (
+            not isinstance(rows, list)
+            or not 1 <= len(rows) <= len(tasks)
+            or not isinstance(sizes, list)
+            or any(type(n) is not int or n < 1 for n in sizes)
+            or sum(sizes) != 2 * len(rows)
+        ):
+            raise ValueError("Invalid patient batch size")
+        return [checked_comparison(row, tasks[i][1]) for i, row in enumerate(rows)], sizes
 
 
 class Remote:
@@ -737,14 +784,7 @@ class Remote:
     @contextlib.contextmanager
     def investigation(self):
         with self._patient_stream("probes.py", 360) as request:
-            def measure(prompts, experiment, *, serial=False):
-                payload = {"prompts": prompts, "experiment": experiment}
-                if serial:
-                    payload["serial"] = True
-                result = request(payload)
-                return checked_comparison(result, experiment)
-
-            yield measure
+            yield Measurements(request)
 
     def answers(self, folder, prompts, trace=False):
         result = self.run(

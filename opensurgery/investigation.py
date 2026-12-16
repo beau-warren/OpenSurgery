@@ -1,11 +1,13 @@
 """Automatic and operator-reviewed diagnostic rounds on a fixed checkpoint."""
 
 import json
+import time
+from contextlib import contextmanager
 from itertools import combinations
 from math import comb
 from pathlib import Path
 
-from . import weights
+from . import cloud, weights
 from .storage import save
 from .terminal import ACTIVITY, PATIENT, SURGEON, InputCancelled, transcript_text
 
@@ -199,6 +201,9 @@ def design(engine, context, catalog, held_out, files, *, ui=None):
     selected.update(measured_tensors(context.get("investigations"), catalog))
     instruction = (
         "Design one diagnostic round before selecting permanent edits. Use the prior evidence and "
+        "coverage_by_layer to explore under-tested mechanisms. Consider joint effects and specific "
+        "reversible weight trials whenever the measurements support them. Read regional hypotheses "
+        "and independent reviews critically, using the referenced measurement IDs. Use "
         "operator feedback. If replacing a proposal, address the discussion and change the experiment. "
         "Choose the fewest useful matched pairs (1–12). Each must have a standalone target prompt, "
         "a control varying only the factor of interest, and one observable rubric for both. "
@@ -547,6 +552,7 @@ def review(
                     "next_test": previous.get("assessment", {}).get("next_test"),
                     "exhausted_approach": previous.get("assessment", {}).get("stop_reason"),
                 }
+            started = time.monotonic()
             proposal, observations = design(
                 engine, context, catalog, held_out, files, ui=ui if automatic else None
             )
@@ -557,6 +563,7 @@ def review(
                 "surgeon": state["surgeon"],
                 "checkpoint": checkpoint,
                 "proposal": proposal,
+                "timing": {"lead_seconds": round(time.monotonic() - started, 3)},
                 "observations": observations,
                 "results": [],
                 "rentals": [],
@@ -654,35 +661,83 @@ def review(
     return None
 
 
-def collect(session, rounds, current, measure, ui):
-    plan = current["proposal"]
-    results = current["results"]
-    saved = saved_measurements(rounds, current) if current.get("automatic") else {}
+@contextmanager
+def timed(record, key):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        timing = record.setdefault("timing", {})
+        timing[key] = round(timing.get(key, 0) + time.monotonic() - start, 3)
 
-    def compare(index, pair, test):
-        action = "matched interview"
-        if test and test.get("screen"):
-            action = "matched interview and rapid screen of up to 8 components"
-        elif test:
-            action = label(test)
-        description = f"Pair {index + 1} of {len(plan['pairs'])} · {action}"
-        prior = saved.get(measurement_key(pair, test))
+
+def batches(current, queue, measure, saved, ui, persist):
+    """Drain ready work in order. Yield an entire completed batch even if paused mid-call."""
+    pairs = current["proposal"]["pairs"]
+
+    def request(i, test, source):
+        pair = pairs[i]
+        return [pair["prompt"], pair["control"]], test
+
+    def parallel(item):
+        i, test, _ = item
+        if measurement_key(pairs[i], test) in saved:
+            return False
+        return not test or test.get("screen") or all("ablate" in part for part in weights.parts(test))
+
+    def announce(i, experiment, agent):
+        action = (
+            label(experiment) if experiment and not experiment.get("screen") else "matched interview"
+        )
+        if experiment and experiment.get("screen"):
+            action += " and rapid screen of up to 8 components"
+        prefix = f"Specialist {agent} · " if agent else ""
+        ui.say(f"{prefix}Pair {i + 1} of {len(pairs)} · {action}")
+
+    while queue and not ui.paused.is_set():
+        index, test, source = queue[0]
+        prior = saved.get(measurement_key(pairs[index], test))
         if prior:
             number, result = prior
-            source = result.get("reused_from", number)
-            ui.say(f"{description} · reused from round {source}")
-            return {k: v for k, v in result.items() if k != "experiment"} | {"reused_from": source}
-        ui.say(description)
-        return measure([pair["prompt"], pair["control"]], test)
+            origin = result.get("reused_from", number)
+            ui.say(f"Pair {index + 1} · reused from round {origin}")
+            queue.pop(0)
+            clean = {k: v for k, v in result.items() if k not in ("experiment", "specialist")}
+            yield index, test, source, dict(clean, reused_from=origin)
+            persist()
+            continue
+        size = 1
+        if isinstance(measure, cloud.Measurements) and parallel(queue[0]):
+            while size < len(queue) and parallel(queue[size]):
+                size += 1
+        if size > 1:
+            ui.say(f"GPU · {size} paired comparisons ready · adapting to available memory")
+        else:
+            announce(*queue[0])
+        with timed(current, "worker_seconds"):
+            if size > 1:
+                results, sizes = measure.parallel([request(*item) for item in queue[:size]])
+                current.setdefault("batch_sizes", []).extend(sizes)
+                ui.say(f"GPU · {len(results)} paired comparisons · up to {max(sizes)} prompts together")
+            else:
+                results = [measure(*request(*queue[0]))]
+        for observed in results:
+            i, experiment, agent = queue.pop(0)
+            if size > 1:
+                announce(i, experiment, agent)
+            yield i, experiment, agent, observed
+        persist()
 
-    for index, pair in enumerate(plan["pairs"]):
-        if index == len(results):
-            if ui.paused.is_set():
-                return
-            baseline = compare(index, pair, {"screen": True} if plan.get("screen") else None)
+
+def capture(current, queue, measure, saved, ui, persist):
+    results = current["results"]
+    for index, test, source, observed in batches(current, queue, measure, saved, ui, persist):
+        if not test or test.get("screen"):
+            baseline = observed
             results.append({"baseline": baseline, "tests": []})
-            save(session / "investigations.json", rounds)
-            ui.say(f"Patient · {baseline['answers'][0]}\nControl · {baseline['answers'][1]}", style=PATIENT)
+            ui.say(
+                f"Patient · {baseline['answers'][0]}\nControl · {baseline['answers'][1]}", style=PATIENT
+            )
             if not baseline["candidates"]:
                 ui.say("Only layer traces are available for this model’s projection layout.")
             for c in baseline.get("shortlist", baseline["candidates"]):
@@ -694,15 +749,11 @@ def collect(session, rounds, current, measure, ui):
                     f"{c['projection']} · {c['kind']} {c['index']} · "
                     f"activation RMS difference {c['rms_difference']:.5g}{screen}"
                 )
-        row = results[index]
-        for position, test in enumerate(scheduled(plan, row["baseline"], row["tests"])):
-            if position < len(row["tests"]):
-                continue
-            if ui.paused.is_set():
-                return
-            observed = compare(index, pair, test)
+        else:
+            row = results[index]
+            if source:
+                observed["specialist"] = source
             row["tests"].append({"experiment": test, **observed})
-            save(session / "investigations.json", rounds)
             if "changed_weights" in observed and "reused_from" not in observed:
                 ui.say(
                     f"Changed {observed['changed_weights']} weights in memory. Original values restored."
@@ -716,6 +767,44 @@ def collect(session, rounds, current, measure, ui):
             ):
                 outcome = "reply unchanged" if original == answer else "reply changed"
                 ui.say(f"{side} · {outcome} · maximum next-token logit change {delta:.5g}")
+
+
+def collect(session, rounds, current, measure, ui):
+    plan = current["proposal"]
+    results = current["results"]
+    saved = saved_measurements(rounds, current) if current.get("automatic") else {}
+
+    def run(queue):
+        capture(
+            current, queue, measure, saved, ui, lambda: save(session / "investigations.json", rounds)
+        )
+
+    indices = range(len(plan["pairs"]))
+    groups = (
+        [indices]
+        if current.get("automatic") and isinstance(measure, cloud.Measurements)
+        else [[i] for i in indices]
+    )
+    for group in groups:
+        baseline = {"screen": True} if plan.get("screen") else None
+        run([(i, baseline, None) for i in group if i >= len(results)])
+        if ui.paused.is_set():
+            return
+        # Joint search depends on the complete set of single-intervention results.
+        for joint in (False, True):
+            queue = []
+            for i in group:
+                row = results[i]
+                tests = singles(plan, row["baseline"])
+                if joint:
+                    tests += combinations_for(plan, tests, row["tests"])
+                queue.extend((i, t, None) for t in tests[len(row["tests"]) :])
+            if not joint:
+                # Singles already put each pair's weight trials after its masks.
+                queue.sort(key=lambda item: "edit" in item[1])
+            run(queue)
+            if ui.paused.is_set():
+                return
 
 
 def excerpt(text, limit):
@@ -736,6 +825,10 @@ def evidence(rounds, *, full_replies=False):
         raw = json.dumps([plan["pairs"], latest["results"]], ensure_ascii=False)
         full_replies = len(raw.encode()) <= FULL_COMPARISON_BYTES
     known = {}
+    regional = {}
+    for job in latest.get("regions", []):
+        for c in job.get("screen", []):
+            regional[component(c)] = {k: c[k] for k in ("projection","kind","index","width")}
     for r in reversed(finished):
         for row in r["results"]:
             baseline = row["baseline"]
@@ -766,6 +859,7 @@ def evidence(rounds, *, full_replies=False):
             comparison["baseline_reused_from"] = baseline["reused_from"]
         for trial in row["tests"]:
             item = {k: v for k, v in trial.items() if k != "answers"}
+            item["ref"] = f"P{len(comparisons)+1}.T{len(comparison['tests'])+1}"
             item["answers"] = [
                 reply(answer) if answer != original else "(unchanged)"
                 for answer, original in zip(trial["answers"], baseline["answers"], strict=True)
@@ -782,7 +876,13 @@ def evidence(rounds, *, full_replies=False):
             if report.get("reviews")
         ],
         "comparisons": comparisons,
-        "known_targets": list(known.values())[:48],
+        "known_targets": list((dict(list(known.items())[:48]) | regional).values()),
+        "coverage_by_layer": latest.get("coverage_by_layer", {}),
+        "regional_experiments": [
+            {k:v for k,v in job.items() if k in ("id","layers","pair","hypothesis","skipped")}
+            for job in latest.get("regions", [])
+        ],
+        "independent_reviews": latest.get("panels", []),
         "recent_weight_trials": [
             {
                 **t["experiment"],

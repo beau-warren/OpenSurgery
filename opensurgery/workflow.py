@@ -4,7 +4,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import hub, investigation, research, weights
+from . import hub, investigation, regions, research, weights
 from .cloud import Remote, final_answer, rental
 from .storage import read, save, write_file
 from .surgeon import mode_label
@@ -503,6 +503,13 @@ def audit_report(session, state):
             for number, batch in record.get("specialists", {}).items():
                 roles = ", ".join(batch["reviews"])
                 rows.append(f"Specialist advice · batch {number} · {roles}\n")
+            rows.extend(line + "\n" for line in regions.summary(record))
+            for job in record.get("regions", []):
+                rows.append(f"Specialist {job['id']} · layers {job['layers']} · "
+                            f"{job.get('hypothesis') or job.get('skipped','Pending')}\n")
+            for panel in record.get("panels", []):
+                rows.append(f"{panel['id']} · {', '.join(panel['refs'])} · "
+                            f"{panel.get('report') or panel.get('skipped','Pending')}\n")
             for i, row in enumerate(record["results"], 1):
                 rows.append(f"Pair {i} · {plan['pairs'][i - 1]['rubric']}\n")
                 baseline = row["baseline"]
@@ -519,15 +526,17 @@ def audit_report(session, state):
                         f"- `{c['projection']}` {c['kind']} {c['index']} · "
                         f"activation RMS difference {c['rms_difference']:.6g}{screen}"
                     )
-                for test in row["tests"]:
+                for j, test in enumerate(row["tests"], 1):
                     operation = investigation.label(test["experiment"])
+                    if agent := test.get("specialist"):
+                        operation = f"Specialist {agent} · {operation}"
                     if "changed_weights" in test:
                         operation += f" · {test['changed_weights']} values changed and restored"
                     if source := test.get("reused_from"):
                         operation += f" · reused from round {source}"
                     differences = test["max_abs_logit_delta"]
                     rows.append(
-                        f"- {operation} · maximum absolute next-token logit change "
+                        f"- P{i}.T{j} · {operation} · maximum absolute next-token logit change "
                         f"{differences[0]:.6g} on target and {differences[1]:.6g} on control"
                     )
             check = record.get("validation", {})

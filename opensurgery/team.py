@@ -8,7 +8,7 @@ import asyncio
 import json
 
 DEFAULT_REVIEWERS = 4
-MAX_REVIEWERS = 16
+MAX_REVIEWERS = 50
 
 
 def reviewer_limit(value):

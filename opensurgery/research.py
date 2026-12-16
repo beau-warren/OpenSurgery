@@ -4,7 +4,7 @@ import re
 from difflib import SequenceMatcher
 from html import escape
 
-from . import investigation, validation
+from . import investigation, regions, validation
 from .storage import write_file
 from .surgeon import mode_label
 from .terminal import ACTIVITY, PATIENT, SURGEON, transcript_text
@@ -25,6 +25,7 @@ def totals(rounds, steps):
     pairs = [row for r in rounds for row in r["results"]]
     fresh = [row for row in pairs if "reused_from" not in row["baseline"]]
     screens = sum("screen_delta" in c for row in fresh for c in row["baseline"].get("shortlist", []))
+    screens += sum(len(j.get("screen", [])) for r in rounds for j in r.get("regions", []))
     return [
         ("Prompt pairs", len(fresh)),
         ("Quick tests", screens),
@@ -241,6 +242,15 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
             parts.append(f"<p>Design · {text(designer['model'])} · {mode_label(designer)}</p>")
         if reviewer := r.get("reviewer"):
             parts.append(f"<p>Review · {text(reviewer['model'])} · {mode_label(reviewer)}</p>")
+        for line in regions.summary(r):
+            parts.append(f"<p>{text(line)}</p>")
+        for job in r.get("regions", []):
+            parts.append(f"<p>Specialist {text(job['id'])} · layers {text(job['layers'])} · "
+                         f"{text(job.get('hypothesis') or job.get('skipped','Pending'))}</p>")
+        for panel in r.get("panels", []):
+            links = " ".join(f'<a href="#{text(ref)}">{text(ref)}</a>' for ref in panel["refs"])
+            parts.append(f"<details><summary>{text(panel['id'])} review</summary>{links}"
+                         f"<p>{text(panel.get('report') or panel.get('skipped','Pending'))}</p></details>")
         for number, batch in r.get("specialists", {}).items():
             parts.append(f"<details><summary>Specialist advice · batch {text(number)}</summary>")
             for role, advice in batch["reviews"].items():
@@ -255,8 +265,10 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         for i, row in enumerate(r["results"], 1):
             if source_round := row["baseline"].get("reused_from"):
                 parts.append(f"<p>Pair {i} · baseline reused from round {text(source_round)}</p>")
-            for test in row["tests"]:
+            for j, test in enumerate(row["tests"], 1):
                 label = investigation.label(test["experiment"])
+                if agent := test.get("specialist"):
+                    label = f"Specialist {agent} · {label}"
                 if "changed_weights" in test:
                     label += f" · {test['changed_weights']} values changed and restored"
                 if source_round := test.get("reused_from"):
@@ -267,7 +279,7 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
                     for a, b in zip(row["baseline"]["answers"], test["answers"], strict=True)
                 ]
                 parts.append(
-                    f'<p class="caption">Pair {i} · {text(label)}<br>'
+                    f'<p class="caption" id="P{i}.T{j}">P{i}.T{j} · {text(label)}<br>'
                     f"Largest next-token score shift · target {delta[0]:.4g} ({changed[0]} reply) · "
                     f"control {delta[1]:.4g} ({changed[1]} reply)</p>"
                 )

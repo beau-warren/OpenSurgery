@@ -3,6 +3,7 @@
 import gc
 import json
 import sys
+from contextlib import nullcontext
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -89,6 +90,9 @@ def capacity(model, length, requested):
     kv_heads = getattr(config, "num_key_value_heads", None) or heads
     cache = 2 * layers * kv_heads * width * length * max(2, model.dtype.itemsize)
     free, _ = torch.cuda.mem_get_info(model.device)
+    # Cached blocks owned by this process can serve another batch. Counting
+    # only driver-reported free bytes would keep shrinking after warmup.
+    free += max(0, torch.cuda.memory_reserved(model.device) - torch.cuda.memory_allocated(model.device))
     return max(1, min(requested, int(free * 0.65) // (cache + 256 * 1024**2)))
 
 
@@ -116,10 +120,10 @@ def padded_generation(tokenizer, model, rows, tokens):
 
 
 @torch.inference_mode()
-def interview_batch(tokenizer, model, prompts, tokens=2048):
+def interview_batch(tokenizer, model, prompts, tokens=2048, *, scope=nullcontext):
     """Return a completed prefix. The caller checkpoints it before asking for more."""
-    if not 1 <= len(prompts) <= 16:
-        raise ValueError("Expected 1 to 16 independent prompts")
+    if not prompts:
+        raise ValueError("Expected independent prompts")
     rows = []
     budget = None
     for prompt in prompts:
@@ -135,14 +139,16 @@ def interview_batch(tokenizer, model, prompts, tokens=2048):
         size = capacity(model, length + budget, len(rows))
         while size > 1:
             try:
-                return padded_generation(tokenizer, model, rows[:size], budget)
+                with scope(size):
+                    return padded_generation(tokenizer, model, rows[:size], budget)
             except torch.cuda.OutOfMemoryError:
                 size //= 2
             # Release the exception traceback before reclaiming temporary allocations.
             gc.collect()
             if torch.device(model.device).type == "cuda":
                 torch.cuda.empty_cache()
-    return [generate(tokenizer, model, prompts[0], tokens)]
+    with scope(1):
+        return [generate(tokenizer, model, prompts[0], tokens)]
 
 
 if __name__ == "__main__":

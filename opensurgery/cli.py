@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, hub, investigation, research, standby, surgeon, team, updates, validation, weights, workflow
+from . import cleanup, cloud, hub, investigation, regions, research, standby, surgeon, team, updates, validation, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -36,6 +36,7 @@ class Workbench:
         self.ui = ui
         self.session = None
         self.agents = None
+        self.specialists = None
         self.download = None
         self.upload_percent = None
         self.rental_stack = None
@@ -99,7 +100,10 @@ class Workbench:
             agents = [("", "\n Agents  ")]
             limit = (state if session else self.prefs).get("reviewer_limit", team.DEFAULT_REVIEWERS)
             counts = self.agents
-            if counts is None:
+            if self.specialists:
+                active, queued = self.specialists
+                agents.append(("ansibrightgreen", f"{active} specialists active · {queued} queued"))
+            elif counts is None:
                 agents.append(("", "Idle"))
             else:
                 active, total = counts
@@ -127,6 +131,10 @@ class Workbench:
             total = previous[1]
             label = "subagent" if total == 1 else "subagents"
             self.ui.say(f"Ultra · the lead spawned {total} {label} during this request.")
+
+    def update_specialists(self, active, queued):
+        self.specialists = (active, queued) if active else None
+        self.ui.app.invalidate()
 
     def update_download(self, progress):
         self.download = progress
@@ -827,6 +835,8 @@ class Workbench:
             groups = sum("combine" in t["experiment"] for row in results for t in row["tests"])
             if groups:
                 self.ui.say(f"Combined interventions · {groups}")
+            for message in regions.summary(record):
+                self.ui.say(message)
             check = record.get("validation", {})
             if check and "summary" not in check:
                 self.ui.say(f"Fresh validation · {len(check.get('results', []))}/4 comparisons saved")
@@ -1066,7 +1076,7 @@ class Workbench:
                 while pending:
                     if self.ui.paused.is_set():
                         raise InputCancelled("Baseline paused")
-                    answers = ask([q["prompt"] for q in pending[:16]])
+                    answers = ask([q["prompt"] for q in pending])
                     self.ui.say(f"Patient interview · batch of {len(answers)}")
                     incomplete = None
                     for result in answers:
@@ -1117,6 +1127,7 @@ class Workbench:
                 evaluation=workflow.grade_summary(self.session, state),
             )
             if automatic:
+                context["coverage_by_layer"] = regions.coverage(catalog, matched)
                 number = 1 + sum(r["status"] == "reviewed" for r in matched)
                 self.ui.say(f"Automatic research · round {number} on this checkpoint")
                 if lease := state.get("lease"):
@@ -1162,7 +1173,65 @@ class Workbench:
                     command = "/run surgery" if automatic else "/investigate"
                     self.ui.say(f"Investigation paused. Resume with {command}.", style="class:pause")
                     return
+            if (
+                automatic
+                and current.get("automatic")
+                and current["status"] == "accepted"
+                and state["surgeon"].get("reasoning_effort") == "ultra"
+                and engine.reviewer_limit
+                and regions.projections(catalog)
+            ):
+                if self.ui.paused.is_set():
+                    return
+                matched = workflow.matching_rounds(rounds, state)
+                if "regions" not in current:
+                    slots = engine.reviewer_limit
+                    if lease := state.get("lease"):
+                        slots = min(slots, int(cloud.remaining_minutes(lease) // regions.MAX_MINUTES))
+                    current["regions"] = regions.assign(
+                        catalog, matched, current, slots if measure else 0
+                    )
+                    save(path, rounds)
+                count = len(current["regions"])
+                if regions.needs_worker(current):
+                    self.ui.say(
+                        f"Regional experiments · {count} assignments on one patient · "
+                        f"up to {count * 4} additional paired comparisons"
+                    )
+                    remote = self.staged_worker(
+                        state, "investigation", regions.estimated_minutes(current)
+                    )
+                    if remote is None:
+                        return
+                    if measure is None:
+                        measure = resources.enter_context(remote.investigation())
+                    state["mode"] = "Regional experiments"
+                    save(self.session / "session.json", state)
+                    regions.explore(
+                        engine,
+                        current,
+                        catalog,
+                        measure,
+                        investigation.saved_measurements(rounds, current),
+                        self.ui,
+                        self.update_specialists,
+                        lambda: save(path, rounds),
+                    )
+                    if self.ui.paused.is_set():
+                        return
+                state["mode"] = "Independent review"
+                save(self.session / "session.json", state)
+                regions.review(
+                    engine, current, self.ui, self.update_specialists, lambda: save(path, rounds)
+                )
+                state["mode"] = "Surgeon review"
+                save(self.session / "session.json", state)
+                if self.ui.paused.is_set():
+                    return
             current["status"] = "measured"
+            current["coverage_by_layer"] = regions.coverage(
+                catalog, workflow.matching_rounds(rounds, state)
+            )
             save(path, rounds)
             if self.ui.paused.is_set():
                 return
@@ -1182,7 +1251,10 @@ class Workbench:
             )
             check = current.get("validation")
             if check is None:
-                proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
+                with investigation.timed(current, "lead_seconds"):
+                    proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
+                for line in regions.summary(current):
+                    self.ui.say(line)
                 if automatic and proposal["edits"]:
                     check = current["validation"] = dict(candidate=proposal, surgeon=state["surgeon"])
                     save(path, rounds)
