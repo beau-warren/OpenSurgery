@@ -338,7 +338,7 @@ class Terminal:
                 {
                     "": "bg:#292d30 #ebe9df",
                     "header": "bg:#000000 #f6f2e6 bold",
-                    "title-shadow": "#8b0000 nobold",
+                    "title-shadow": "#af0000 nobold",
                     "edge": "bg:#181a1c #697074",
                     "hint": "bg:#ffffff #a31d24 bold",
                     "pause": "#ff7575 bold",
