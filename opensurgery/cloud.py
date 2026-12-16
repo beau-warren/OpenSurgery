@@ -1,6 +1,7 @@
 """Rental quotes, durable lease identity and the SSH transport on dedicated instances."""
 
 import contextlib
+import hashlib
 import ipaddress
 import json
 import math
@@ -16,6 +17,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
+from . import standby
 from .storage import SAVE_LOCK, safe_name, save
 
 PACKAGE = Path(__file__).parent.resolve()
@@ -205,6 +207,8 @@ def close_lease(session, state, cloud, timeout=180):
             {**lease, "seconds": round(elapsed, 2), "estimated_usd": round(cost, 4)}
         )
     state["lease"], state["gpu"] = None, "Off"
+    if standby.marker(lease):
+        state["mode"] = "Surgery"
     save(session / "session.json", state)
 
 
@@ -220,6 +224,7 @@ class RentalBudget:
         self.lock = threading.Lock()
         self.timer = None
         self.expired = False
+        self.detached = False
 
     def deadline(self, amount):
         return self.start + 3600 * amount / self.lease["hourly_usd"]
@@ -227,7 +232,7 @@ class RentalBudget:
     def arm(self, amount):
         def fire():
             with self.lock:
-                if self.timer is not timer or self.expired:
+                if self.timer is not timer or self.expired or self.detached:
                     return
                 self.expired = True
             self.expire()
@@ -250,6 +255,7 @@ class RentalBudget:
             if (
                 not self.timer
                 or self.expired
+                or self.detached
                 or now >= self.deadline(old)
                 or self.state.get("lease") is not self.lease
                 or self.state["gpu"] != "Running"
@@ -275,12 +281,62 @@ class RentalBudget:
             self.timer.cancel()
             self.timer = replacement
 
+    def detach(self, until, staged):
+        with SAVE_LOCK, self.lock:
+            remaining = self.deadline(self.lease["budget_usd"]) - time.monotonic()
+            until = min(until, time.time() + remaining)
+            if (
+                not self.timer or self.expired or self.detached or until <= time.time()
+                or self.state.get("lease") is not self.lease or self.state["gpu"] != "Running"
+            ):
+                raise ValueError("This GPU is no longer available to keep running.")
+            standby.handoff(self.path.parent, self.state, until, staged)
+            self.detached = True
+
     def close(self):
         with self.lock:
             timer, self.timer = self.timer, None
         if timer:
             timer.cancel()
             timer.join()
+
+
+@contextlib.contextmanager
+def monitored(session, state, cloud, on_limit, *, reconnect=False):
+    """Transfer responsibility for shutdown only after the new timer is armed."""
+    lease = state["lease"]
+
+    def expire():
+        try:
+            if on_limit:
+                on_limit()
+        finally:
+            try:
+                cloud.terminate(lease["id"])
+            except (OSError, RuntimeError, ValueError):
+                # close_lease confirms termination or leaves recovery information.
+                pass
+
+    control = RentalBudget(session, state, expire)
+    owned = not reconnect
+    try:
+        if reconnect:
+            hold = standby.marker(lease)
+            if not hold or hold["until"] <= time.time() or remaining_minutes(lease) <= 0:
+                raise ValueError("The paused GPU deadline has passed. Check /recover GPU.")
+            control.start -= rental_cost(lease)[0]
+            control.start_watchdog()
+            active = dict(lease)
+            del active["standby"]
+            save(session / "session.json", dict(state, lease=active, mode="GPU decision"))
+            del lease["standby"]
+            state["mode"] = "GPU decision"
+            owned = True
+        yield control
+    finally:
+        control.close()
+        if owned and not control.detached:
+            close_lease(session, state, cloud)
 
 
 @contextlib.contextmanager
@@ -300,24 +356,11 @@ def rental(session, state, cloud, quote, ssh_name, *, on_limit=None, on_budget=N
         or not 0 < estimate <= budget
     ):
         raise ValueError("The rental estimate exceeds the approved GPU budget or has an invalid rate.")
-    lease = {"name": name, "started_at": time.time(), "hourly_usd": rate, "budget_usd": budget}
+    lease = dict(name=name, started_at=time.time(), hourly_usd=rate, budget_usd=budget,
+                 transfer_mib_s=quote.get("transfer_mib_s", 15))
     state.update(lease=lease, gpu="Booting")
-
-    # Surgeon requests, transfers and generation can block the main thread.
-    def expire():
-        try:
-            if on_limit:
-                on_limit()
-        finally:
-            try:
-                cloud.terminate(lease["id"])
-            except (OSError, RuntimeError, ValueError):
-                # close_lease confirms termination or leaves recovery information.
-                pass
-
-    budget_control = RentalBudget(session, state, expire)
     save(session / "session.json", state)
-    try:
+    with monitored(session, state, cloud, on_limit) as budget_control:
         try:
             ident = cloud.launch(quote, name, ssh_name)
         except urllib.error.HTTPError as error:
@@ -347,9 +390,6 @@ def rental(session, state, cloud, quote, ssh_name, *, on_limit=None, on_budget=N
         if on_budget:
             on_budget(budget_control)
         yield record
-    finally:
-        budget_control.close()
-        close_lease(session, state, cloud)
 
 
 def final_answer(text):
@@ -545,6 +585,22 @@ class Remote:
         self.run([*docker, *probe], timeout=30)
         return docker
 
+    def verify_checkpoint(self, files):
+        """Check the retained worker against the exact local checkpoint before reuse."""
+        if not files or not all(safe_name(name) for name in files):
+            raise ValueError("Invalid checkpoint file list")
+        paths = [self.root + "/current/" + name for name in files]
+        lines = self.run(["sha256sum", "--", *paths]).splitlines()
+        for path, local, line in zip(paths, files.values(), lines, strict=True):
+            blob = local.resolve()
+            if blob.parent.name == "blobs" and re.fullmatch("[a-f0-9]{64}", blob.name):
+                digest = blob.name
+            else:
+                with local.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if line.split() != [digest, path]:
+                raise ValueError("GPU checkpoint differs from the saved files. Use /recover GPU.")
+
     def _upload_files(self, files, folder):
         sizes = {name: path.stat().st_size for name, path in files.items()}
         total = sum(sizes.values())
@@ -695,8 +751,6 @@ def ssh_identity(cloud, home):
     if not key.exists():
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
     public = key.with_suffix(".pub").read_text().split()
-    import hashlib
-
     name = "opensurgery-" + hashlib.sha256(public[1].encode()).hexdigest()[:16]
     registered = cloud.api("ssh-keys")
     existing = next((k for k in registered if k["name"] == name), None)

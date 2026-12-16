@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, hub, investigation, research, surgeon, team, updates, weights, workflow
+from . import cleanup, cloud, hub, investigation, research, standby, surgeon, team, updates, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -26,7 +26,9 @@ from .storage import (
     set_key,
     write_file,
 )
-from .terminal import BLURB, GPU_DOTS, MENU, InputCancelled, Terminal, patient_line
+from .terminal import BLURB, GPU_DOTS, IDLE_SHUTDOWN, MENU, InputCancelled, Terminal, patient_line
+
+KEEP_GPU = "Pause and exit · keep GPU running"
 
 
 class Workbench:
@@ -38,6 +40,7 @@ class Workbench:
         self.download = None
         self.upload_percent = None
         self.rental_stack = None
+        self.rental_control = None
         self.worker = None
         self.staged = False
         self.quote = None
@@ -51,19 +54,21 @@ class Workbench:
         return read(self.session / "session.json")
 
     @contextmanager
-    def locked_state(self):
+    def locked_state(self, *, allow_standby=False):
         if not self.session:
             raise ValueError("Select /start new surgery or /resume surgery session")
         session = self.session
         with lock(session):
             state = self.state()
+            if standby.marker(state.get("lease")) and not allow_standby:
+                raise ValueError("GPU still billing. Use /resume surgery session or /recover GPU.")
             if (state.get("surgeon") or {}).get("reasoning_effort") != "ultra":
                 yield state
                 return
 
             def change(amount):
                 with SAVE_LOCK:
-                    if self.ui.live_reviewers is not change:
+                    if self.ui.live_reviewers is not change or standby.marker(state.get("lease")):
                         raise ValueError("This session is no longer active.")
                     self.save_reviewer_limit(session / "session.json", state, amount)
 
@@ -149,7 +154,7 @@ class Workbench:
         return cloud.Remote(instance, session, identity, on_upload=self.update_upload)
 
     @contextmanager
-    def rental_scope(self, state):
+    def rental_scope(self, state, *, reconnect=False):
         """One lazy rental for all stages of a command, including operator decisions."""
         if self.rental_stack is not None:
             yield
@@ -165,19 +170,21 @@ class Workbench:
                         raise
                     reason = "You cancelled the action. Your progress is saved."
                 except ValueError as error:
-                    if not self.staged or self.ui.rental_ending:
+                    if not (self.staged or (reconnect and self.worker)) or self.ui.rental_ending:
                         raise
                     reason = str(error)
                 if self.worker and state.get("gpu") == "Running":
-                    self.review_shutdown(state, reason)
+                    self.review_shutdown(state, reason, confirm=not reconnect or bool(reason))
         finally:
             self.rental_stack = None
+            self.rental_control = None
             self.ui.rental_active = False
             self.worker = None
             self.staged = False
             self.original_staged = False
-            if self.quote is not None:
-                self.quote = None
+            had_quote = self.quote is not None
+            self.quote = None
+            if had_quote and not standby.marker(state.get("lease")):
                 state["mode"] = "Surgery"
                 if self.ui.paused.is_set() and state["status"] in ("Planned", "Editing"):
                     state["status"] = "Paused"
@@ -193,9 +200,32 @@ class Workbench:
             style="class:pause",
         )
 
-    def review_shutdown(self, state, reason=None):
+    def offer_keep_gpu(self, state):
+        lease = state["lease"]
+        until = standby.deadline(lease, IDLE_SHUTDOWN)
+        extra = max(0, until - time.time()) * lease["hourly_usd"] / 3600
+        self.ui.say(
+            f"Work will pause. GPU billing continues · {cloud.meter(lease)}\n"
+            f"Shutdown request by {standby.local_time(until)} · about {extra:.2f} USD more if left idle.\n"
+            "Keep this Pi powered and online. Outages or provider delays can increase charges. "
+            "Reopen OpenSurgery and choose /resume surgery session to reconnect.",
+            style="class:pause",
+        )
+        leave = "Keep GPU running and exit"
+        if self.pick("Exit while billing continues?", ["Cancel", leave]) != leave:
+            return False
+        if self.ui.rental_ending or self.ui.paused.is_set():
+            return False
+        try:
+            self.rental_control.detach(until, self.staged)
+        except (RuntimeError, OSError, ValueError) as error:
+            self.ui.say(f"Could not leave the GPU running. {error}", style="class:pause")
+            return False
+        self.ui.shutdown()
+        return True
+
+    def review_shutdown(self, state, reason=None, *, confirm=True):
         """Keep the same lease, clock, watchdog and session lock through the operator decision."""
-        confirm = True
         while True:
             if self.ui.paused.is_set():
                 if state["status"] in ("Planned", "Editing"):
@@ -213,7 +243,8 @@ class Workbench:
                 if confirm:
                     self.ui.say(
                         f"GPU still billing · {cloud.meter(state['lease'])}\n"
-                        "Yes shuts down the GPU. No keeps it running and billing. F3 changes the budget."
+                        "Yes shuts down the GPU. No keeps it billing and opens options to resume "
+                        "or exit with the GPU running. F3 changes the budget."
                     )
                     if reason:
                         self.ui.say(f"Work paused · {reason}", style="class:pause")
@@ -222,6 +253,8 @@ class Workbench:
                     reason = None
                     confirm = False
                 options = ["Show session history", "Terminate instance"]
+                if self.rental_control:
+                    options.insert(1, KEEP_GPU)
                 if self.staged:
                     options.insert(0, "Discuss findings with surgeon")
                     if state["status"] in ("Planned", "Paused", "Comparing", "Editing"):
@@ -234,6 +267,9 @@ class Workbench:
                 action = self.pick("GPU running · billing continues", options)
                 if action == "Terminate instance":
                     confirm = True
+                elif action == KEEP_GPU:
+                    if self.offer_keep_gpu(state):
+                        return
                 elif action == "Show session history":
                     self.history()
                 elif action == "Discuss findings with surgeon":
@@ -285,6 +321,10 @@ class Workbench:
                 break
         return False
 
+    def set_rental_control(self, control):
+        self.rental_control = control
+        self.ui.set_live_budget(control)
+
     def staged_worker(self, state, mode, minutes, transfer_bytes=0):
         if self.ui.paused.is_set():
             return None
@@ -307,7 +347,7 @@ class Workbench:
                 self.quote,
                 ssh[0],
                 on_limit=self.budget_reached,
-                on_budget=self.ui.set_live_budget,
+                on_budget=self.set_rental_control,
             )
         )
         self.rental_stack.callback(self.ui.set_live_budget, None)
@@ -378,6 +418,8 @@ class Workbench:
         with lock(target) if target else nullcontext():
             path = target / "session.json" if target else HOME / "preferences.json"
             state = read(path) if target else self.prefs
+            if standby.marker(state.get("lease")):
+                raise ValueError("Reconnect with /resume surgery session, then press F4.")
             current = state.get("reviewer_limit", team.DEFAULT_REVIEWERS)
             scope = state["name"] if target else "Default for new sessions"
             self.ui.say(
@@ -726,11 +768,11 @@ class Workbench:
         )
         if not sessions:
             raise ValueError("No saved sessions")
-        options = {
-            f"{s['name']} · {s['status']} · {p.parent.name[:8]}": p.parent
-            for p in sessions
-            for s in [read(p)]
-        }
+        options = {}
+        for path in sessions:
+            state = read(path)
+            status = "Paused · GPU billing" if standby.marker(state.get("lease")) else state["status"]
+            options[f"{state['name']} · {status} · {path.parent.name[:8]}"] = path.parent
         return options[self.pick(label, list(options))]
 
     def delete_session(self):
@@ -810,7 +852,9 @@ class Workbench:
     def resume(self):
         self.select_session()
         s = self.state()
-        if s.get("lease"):
+        if standby.marker(s.get("lease")):
+            self.resume_gpu(s)
+        elif s.get("lease"):
             self.ui.say("This session has a recorded rental. Use /recover GPU to confirm termination.")
         elif s["status"] in ("Paused", "Editing", "Comparing", "Planned", "New", "Needs evidence"):
             self.run_surgery()
@@ -818,6 +862,85 @@ class Workbench:
             self.ui.say(
                 "Session loaded. Use /evaluate patient, /chat with patient, /publish checkpoint or /report."
             )
+
+    def resume_gpu(self, saved):
+        lease = saved["lease"]
+        hold = lease["standby"]
+        self.ui.say(
+            f"Paused GPU · {cloud.meter(lease)}\n"
+            f"Shutdown scheduled for {standby.local_time(hold['until'])}. "
+            "Reconnecting keeps the original launch time and budget."
+        )
+        reconnect = "Reconnect to running GPU"
+        action = self.pick("Paused GPU", [reconnect, "Keep paused", "Terminate instance"])
+        if action == "Keep paused":
+            return
+        if action == "Terminate instance":
+            if self.pick("Terminate instance?", ["No", "Yes"]) == "Yes":
+                self.end_paused_gpu(hold)
+            return
+        if time.time() >= hold["until"] or saved["gpu"] != "Running":
+            raise ValueError("The pause has expired or shutdown is underway. Check /recover GPU.")
+        keys = credentials()
+        client = cloud.Lambda(keys["LAMBDA_API_KEY"])
+        record = client.lookup(lease["id"])
+        if record["status"] == "terminated":
+            self.end_paused_gpu(hold)
+            return
+        if (
+            record["status"] != "active"
+            or record.get("id") != lease["id"]
+            or record.get("name", lease["name"]) != lease["name"]
+            or not record.get("ip")
+        ):
+            raise ValueError("Could not verify the paused GPU. Check the provider before reconnecting.")
+
+        # Keep the independent timer running through network and checkpoint checks.
+        # Do not hold the session lock while waiting on SSH or the operator.
+        worker = self.remote(record, self.session, HOME / "ssh" / "worker")
+        hub.restore(saved, keys["HF_TOKEN"], on_download=self.update_download)
+        files = hub.current_files(saved)
+        if hold["staged"]:
+            self.ui.say("Verifying the checkpoint on the running GPU…")
+            worker.verify_checkpoint(files)
+        with self.locked_state(allow_standby=True) as state:
+            if (
+                not standby.matches(state, hold["token"])
+                or state["lease"]["id"] != lease["id"] or state["gpu"] != "Running"
+            ):
+                raise ValueError("This rental changed while reconnecting. Reload the session.")
+            self.ui.rental_ending = False
+            with self.rental_scope(state, reconnect=True):
+                control = self.rental_stack.enter_context(
+                    cloud.monitored(self.session, state, client, self.budget_reached, reconnect=True)
+                )
+                self.set_rental_control(control)
+                self.rental_stack.callback(self.ui.set_live_budget, None)
+                self.ui.rental_active = True
+                self.worker = worker
+                self.quote = read(self.session / "approved-quote.json", {})
+                self.quote.update(
+                    hourly_usd=lease["hourly_usd"], budget_usd=lease["budget_usd"],
+                    transfer_mib_s=lease["transfer_mib_s"],
+                )
+                state["files"] = saved["files"]
+                state["steps"] = saved["steps"]
+                try:
+                    worker.prepare()
+                    if not hold["staged"] and not self.ui.paused.is_set():
+                        worker.stage(files)
+                    self.staged = hold["staged"] or not self.ui.paused.is_set()
+                    self.ui.say("Reconnected to the same GPU. The original rental clock is still running.")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    raise ValueError(f"GPU preparation failed. {error}") from error
+
+    def end_paused_gpu(self, hold):
+        with lock(self.session):
+            state = self.state()
+            if not standby.matches(state, hold["token"]):
+                raise ValueError("This rental changed. Reload the session.")
+            cloud.close_lease(self.session, state, cloud.Lambda(credentials()["LAMBDA_API_KEY"]))
+        self.ui.say("GPU off. The local checkpoint is saved.")
 
     def approve_rental(self, state, mode, minutes):
         self.ui.say("Checking available GPUs. Choose a quote, then confirm the launch separately.")
@@ -1654,7 +1777,7 @@ class Workbench:
                 workflow.audit_report(self.session, state)
                 self.show_summary(state)
         elif cmd == "/recover gpu":
-            with self.locked_state() as state:
+            with self.locked_state(allow_standby=True) as state:
                 client = cloud.Lambda(credentials()["LAMBDA_API_KEY"])
                 lease = state.get("lease")
                 if lease and not lease.get("id") and not client.named(lease["name"]):
@@ -1702,6 +1825,18 @@ class Workbench:
         self.ui.say(BLURB)
         if startup:
             self.ui.say(startup)
+        for path in (HOME / "sessions").glob("*/session.json"):
+            try:
+                state = read(path, {})
+                if hold := standby.marker(state.get("lease")):
+                    self.ui.say(
+                        f"{state['name']} · Paused GPU may still be billing. "
+                        f"Shutdown scheduled for {standby.local_time(hold['until'])}. "
+                        "Use /resume surgery session to reconnect or terminate.",
+                        style="class:pause",
+                    )
+            except (OSError, ValueError, KeyError):
+                continue
         time.sleep(2)
         self.ui.busy = True
         try:

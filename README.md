@@ -103,7 +103,17 @@ The suggested budget is **$5 per rental**. The header shows elapsed time, estima
 
 Use **F3** or `/budget` while a GPU is running, even while the surgeon is working. Enter a new total in USD and confirm it with Enter. Esc cancels. The total includes spending since launch, must exceed current estimated spend, and becomes this session's budget for later rentals. The original launch time and other sessions' defaults stay unchanged.
 
-The shutdown prompt also appears when research finishes or you pause. **No** keeps billing active and opens a menu for continued research, discussion or shutdown. The original timer stays in effect. Budget exhaustion, the one-hour idle cutoff, exiting the app and unrecoverable failures still trigger cleanup without waiting for input. Provider delays or a lost connection can increase the final charge. Keep the workbench online through termination. If interrupted, check the provider dashboard and use `/recover GPU`. Resume saved work with `/resume surgery session`.
+The shutdown prompt appears when research finishes or you pause. **Yes** requests termination. **No** keeps billing active and opens a menu for continued research, discussion, pausing or shutdown. The original rental budget stays in effect. Ordinary exit, budget exhaustion, the idle cutoff and unrecoverable failures still trigger cleanup.
+
+### Close the terminal and keep the GPU
+
+1. Choose `/pause & save checkpoint`. Wait for the current operation to finish and answer **No** to **Terminate instance?**
+2. Select **Pause and exit · keep GPU running**. Review the hourly rate, estimated additional cost and local shutdown time. Choose **Keep GPU running and exit**. Wait for OpenSurgery to exit before closing the terminal.
+3. Reopen OpenSurgery and choose `/resume surgery session`. Select the session marked **Paused · GPU billing**. Choose **Reconnect to running GPU**, **Keep paused** or **Terminate instance**. Reconnecting verifies the instance and any staged checkpoint before offering to continue work. No replacement GPU launches automatically.
+
+**The GPU continues billing while the surgeon is paused.** The Pi starts a separate timer before exiting. It requests shutdown after one hour away or when the original rental budget runs out, whichever comes first. Reconnecting preserves the launch time and spend. The verified model files stay on the instance. The worker may need to reload them into GPU memory.
+
+Keep the Pi powered, awake and online. Rebooting, logging out of the operating system, losing connectivity or provider delays can interrupt shutdown or increase charges. If interrupted, check the provider dashboard and use `/recover GPU` to request and confirm termination. Closing the terminal directly skips the keep-running option.
 
 ## Updates
 
