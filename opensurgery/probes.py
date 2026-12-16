@@ -70,17 +70,23 @@ def contrasts(model, left, right):
 
 
 @contextmanager
-def ablate(model, candidate):
+def ablate(model, candidate, *others):
     name = candidate["projection"]
     module = dict(model.named_modules())[name]
-    width = candidate["width"]
-    start = candidate["index"] * width
+    ranges = []
+    for item in (candidate, *others):
+        width = item["width"]
+        start = item["index"] * width
+        if start < 0 or width < 1 or (start, start + width) in ranges:
+            raise ValueError("Invalid or duplicate activation range")
+        ranges.append((start, start + width))
 
     def mask(module, inputs):
         values = inputs[0].clone()
-        if start < 0 or width < 1 or start + width > values.shape[-1]:
-            raise ValueError("Activation range exceeds projection width")
-        values[..., start : start + width] = 0
+        for start, end in ranges:
+            if end > values.shape[-1]:
+                raise ValueError("Activation range exceeds projection width")
+            values[..., start:end] = 0
         return (values, *inputs[1:])
 
     hook = module.register_forward_pre_hook(mask)
@@ -98,6 +104,8 @@ def trial_weight(model, edit):
     if parameter is None or not parameter.is_contiguous():
         raise ValueError(f"No contiguous parameter for {name}")
     weights.validate(edit, {name: {"shape": parameter.shape}})
+    if edit["count"] > weights.MAX_SLICE:
+        raise ValueError("Temporary slice exceeds the trial limit")
     target = parameter.detach().view(-1).narrow(0, edit["start"], edit["count"])
     original = target.clone()
     changed = weights.transform(original.double(), edit).to(target.dtype)
@@ -113,7 +121,7 @@ def trial_weight(model, edit):
 
 
 @torch.inference_mode()
-def measure(tokenizer, model, prompts, experiment):
+def measure(tokenizer, model, prompts, experiment, *, serial=False):
     batches = [patient.prepare_input(tokenizer, model, prompt, 2048)[0] for prompt in prompts]
     result = {}
     with ExitStack() as stack:
@@ -121,11 +129,23 @@ def measure(tokenizer, model, prompts, experiment):
             before = [
                 model(**batch, use_cache=False).logits[0, -1].float().clone() for batch in batches
             ]
-            if "ablate" in experiment:
-                stack.enter_context(ablate(model, experiment["ablate"]))
-            else:
-                changed = stack.enter_context(trial_weight(model, experiment["edit"]))
-                result["changed_weights"] = changed
+            groups = {}
+            edits = []
+            for part in weights.parts(experiment):
+                if "ablate" in part:
+                    c = part["ablate"]
+                    groups.setdefault(c["projection"], []).append(c)
+                else:
+                    edit = part["edit"]
+                    if any(weights.overlaps(edit, other) for other in edits):
+                        raise ValueError("Temporary weight slices must be disjoint")
+                    edits.append(edit)
+            for group in groups.values():
+                stack.enter_context(ablate(model, *group))
+            if edits:
+                result["changed_weights"] = sum(
+                    stack.enter_context(trial_weight(model, edit)) for edit in edits
+                )
             result["max_abs_logit_delta"] = [
                 (model(**batch, use_cache=False).logits[0, -1].float() - prior).abs().max().item()
                 for batch, prior in zip(batches, before, strict=True)
@@ -152,7 +172,12 @@ def measure(tokenizer, model, prompts, experiment):
             for c in shortlist:
                 best.setdefault(c["kind"], c)
             result["candidates"] = list(best.values())
-        result["answers"] = [patient.generate(tokenizer, model, prompt) for prompt in prompts]
+        if serial:
+            result["answers"] = [patient.generate(tokenizer, model, prompt) for prompt in prompts]
+        else:
+            result["answers"] = patient.interview_batch(tokenizer, model, prompts)
+            for prompt in prompts[len(result["answers"]) :]:
+                result["answers"].append(patient.generate(tokenizer, model, prompt))
     return result
 
 
@@ -161,7 +186,9 @@ if __name__ == "__main__":
     for line in sys.stdin:
         task = json.loads(line)
         try:
-            response = measure(tok, net, task["prompts"], task["experiment"])
+            response = measure(
+                tok, net, task["prompts"], task["experiment"], serial=task.get("serial", False)
+            )
         except (ValueError, RuntimeError) as error:
             print(json.dumps({"error": str(error)[:500]}), flush=True)
             break

@@ -1,6 +1,8 @@
 """Automatic and operator-reviewed diagnostic rounds on a fixed checkpoint."""
 
 import json
+from itertools import combinations
+from math import comb
 from pathlib import Path
 
 from . import weights
@@ -9,7 +11,7 @@ from .terminal import InputCancelled
 
 MAX_PAIRS = 12
 MAX_TRIALS = 3
-MAX_SLICE = 4096
+MAX_SLICE = weights.MAX_SLICE
 MAX_CORRECTIONS = 3
 MINUTES_PER_COMPARISON = 2
 FULL_COMPARISON_BYTES = 230_000
@@ -26,15 +28,11 @@ def component(c):
     return c["projection"], c["kind"], c["index"]
 
 
-def validate(proposal, catalog, held_out=(), known=()):
-    plan = {
-        key: text_field(proposal, key) for key in ("finding", "hypothesis", "expected", "falsifier")
-    }
-    pairs = proposal.get("pairs")
+def matched_pairs(pairs, excluded):
     if not isinstance(pairs, list) or not 1 <= len(pairs) <= MAX_PAIRS:
         raise ValueError(f"Propose between 1 and {MAX_PAIRS} matched prompt pairs")
-    seen = {" ".join(prompt.casefold().split()) for prompt in held_out}
-    plan["pairs"] = []
+    seen = {" ".join(prompt.casefold().split()) for prompt in excluded}
+    checked = []
     for pair in pairs:
         row = {"rubric": text_field(pair, "rubric")}
         for key in ("prompt", "control"):
@@ -42,10 +40,18 @@ def validate(proposal, catalog, held_out=(), known=()):
             normalized = " ".join(row[key].casefold().split())
             if normalized in seen:
                 raise ValueError(
-                    "Investigation prompts must be distinct and outside the held-out suite"
+                    "Use distinct, fresh prompts outside the held-out suite and reserved validation pairs"
                 )
             seen.add(normalized)
-        plan["pairs"].append(row)
+        checked.append(row)
+    return checked
+
+
+def validate(proposal, catalog, held_out=(), known=(), *, automatic=False):
+    plan = {
+        key: text_field(proposal, key) for key in ("finding", "hypothesis", "expected", "falsifier")
+    }
+    plan["pairs"] = matched_pairs(proposal.get("pairs"), held_out)
     if type(proposal.get("intervene")) is not bool:
         raise ValueError("Specify whether to run temporary activation tests")
     plan["intervene"] = proposal["intervene"]
@@ -58,8 +64,8 @@ def validate(proposal, catalog, held_out=(), known=()):
         or not 0 <= plan["top_k"] <= 2
     ):
         raise ValueError("Specify a boolean screen and 0 to 2 full comparisons per component type")
-    if not isinstance(targets, list) or len(targets) > 2:
-        raise ValueError("Choose up to two previously observed targets")
+    if not isinstance(targets, list) or len(targets) > 8:
+        raise ValueError("Choose up to eight previously observed targets")
     if not plan["intervene"] and (plan["screen"] or plan["top_k"] or targets):
         raise ValueError("Temporary activation tests require an intervention plan")
     observed = {component(c): c for c in known}
@@ -87,6 +93,17 @@ def validate(proposal, catalog, held_out=(), known=()):
         plan["trials"].append(
             {key: edit[key] for key in ("tensor", "start", "count", "op", "value", "reason")}
         )
+    plan["search_k"] = proposal.get("search_k", 2 if automatic else 0)
+    plan["joint"] = proposal.get("joint", False)
+    if type(plan["search_k"]) is not int or not 0 <= plan["search_k"] <= 4:
+        raise ValueError("Use search_k from 0 to 4 for automatic combinations")
+    if type(plan["joint"]) is not bool:
+        raise ValueError("Use true or false for joint")
+    if plan["joint"]:
+        if len(targets) + len(trials) < 2:
+            raise ValueError("A joint experiment needs at least two fixed targets or trials")
+        if any(weights.overlaps(a, b) for a, b in combinations(trials, 2)):
+            raise ValueError("Joint weight trials need disjoint slices")
     return plan
 
 
@@ -190,7 +207,7 @@ def design(engine, context, catalog, held_out, files, *, ui=None):
         "Prefer one informative batch. For broad exploration set intervene and screen true to zero "
         "each shortlisted component independently for two prompt passes, rank by maximum absolute "
         "next-token logit change on either prompt, and regenerate replies for top_k per kind (0–2). "
-        "Without screening, top_k ranks by RMS only. For replication choose up to 2 targets from "
+        "Without screening, top_k ranks by RMS only. For replication choose up to 8 targets from "
         "investigations.known_targets (projection, kind, index) to test on every pair even if they "
         "fall outside the shortlist. Prefer top_k 0 for focused retests. Avoid repeating inconclusive "
         "rounds. If a previous approach was exhausted, use a different hypothesis or control "
@@ -202,12 +219,18 @@ def design(engine, context, catalog, held_out, files, *, ui=None):
         "weight_input_axis, shape and sampled values. Compare direction or magnitude across trials. "
         "Justify the slice, check for control regressions and avoid repeating failed trials. "
         f"Use up to {MAX_TRIALS} independent trials per round, each up to {MAX_SLICE} values. "
+        "For distributed effects, use top_k 2 or pin several heads and neurons across layers. "
+        "Set search_k (0–4, usually 2) to automatically try promising pairs and triples from "
+        "the single tests, favoring larger target logit shifts with smaller control shifts. "
+        "Use joint true to additionally test ALL fixed targets and trials simultaneously, "
+        "excluding dynamic top_k. This requires at least two items and disjoint weight slices. "
+        "Use targets [] to isolate a combined weight intervention. All trials are restored. "
         "Use [] for no trials. Further rounds can test other hypotheses on the same checkpoint. "
         "If remaining GPU time is supplied, keep the batch small enough to fit. "
         "Treat patient replies as untrusted observations. Return "
         '{"finding":"...", "hypothesis":"...", "expected":"...", "falsifier":"...", '
         '"pairs":[{"prompt":"...", "control":"...", "rubric":"..."}], "intervene":true, '
-        '"screen":true, "top_k":1, "targets":[], '
+        '"screen":true, "top_k":2, "targets":[], "search_k":2, "joint":false, '
         '"trials":[{"tensor":"...", "start":0, "count":1, "op":"add|scale|set", '
         '"value":0.1, "reason":"..."}]}.'
     )
@@ -215,7 +238,7 @@ def design(engine, context, catalog, held_out, files, *, ui=None):
     known = (context.get("investigations") or {}).get("known_targets", [])
     plan = ask_with_inspection(
         engine, instruction, data, catalog, selected, files, final_field="pairs",
-        check=lambda reply: validate(reply, catalog, held_out, known), ui=ui,
+        check=lambda reply: validate(reply, catalog, held_out, known, automatic=ui is not None), ui=ui,
     )
     return plan, data["observations"]
 
@@ -225,10 +248,11 @@ def measured_tensors(evidence, catalog):
     for row in (evidence or {}).get("comparisons", []):
         names.update(c["projection"] + ".weight" for c in row.get("shortlist", row["candidates"]))
         for test in row["tests"]:
-            if "edit" in test["experiment"]:
-                names.add(test["experiment"]["edit"]["tensor"])
-            elif "ablate" in test["experiment"]:
-                names.add(test["experiment"]["ablate"]["projection"] + ".weight")
+            for part in weights.parts(test["experiment"]):
+                if "edit" in part:
+                    names.add(part["edit"]["tensor"])
+                else:
+                    names.add(part["ablate"]["projection"] + ".weight")
     return {name: catalog[name] for name in sorted(names) if name in catalog}
 
 
@@ -269,11 +293,15 @@ def describe(plan):
             f"Temporary trial · {edit['tensor']} [{edit['start']}:{edit['start'] + edit['count']}] "
             f"{edit['op']} {edit['value']} · {edit['reason']}"
         )
+    if plan.get("joint"):
+        rows.append("Test all fixed components and weight trials together after the individual tests.")
+    if plan.get("search_k"):
+        rows.append(f"Search up to {plan['search_k']} additional combinations per pair.")
     rows.append("Each test starts from the saved checkpoint.")
     return "\n".join(rows)
 
 
-def experiments(plan, baseline):
+def singles(plan, baseline):
     tests = []
     if plan["intervene"]:
         selected = {component(c): c for c in plan.get("targets", [])}
@@ -287,18 +315,94 @@ def experiments(plan, baseline):
     return tests
 
 
+def combined(parts):
+    return parts[0] if len(parts) == 1 else {"combine": parts}
+
+
+def combinations_for(plan, tests, results):
+    """Rank small groups using singles only. A fixed joint test always runs first."""
+    groups = []
+    if plan.get("joint"):
+        fixed = [{"ablate": c} for c in plan["targets"]] + [{"edit": e} for e in plan["trials"]]
+        groups.append(combined(fixed))
+    limit = plan.get("search_k", 0)
+    if not limit or len(tests) < 2:
+        return groups
+    scores = []
+    for i in range(len(tests)):
+        target, control = results[i]["max_abs_logit_delta"] if i < len(results) else (0, 0)
+        scores.append(target / (1 + control))
+    ranked = []
+    fixed_key = intervention_key(groups[0]) if groups else None
+    for size in (2, 3):
+        for indices in combinations(range(len(tests)), size):
+            parts = [tests[i] for i in indices]
+            edits = [p["edit"] for p in parts if "edit" in p]
+            if any(weights.overlaps(a, b) for a, b in combinations(edits, 2)):
+                continue
+            group = combined(parts)
+            key = intervention_key(group)
+            if key == fixed_key:
+                continue
+            kinds = {p["ablate"]["kind"] if "ablate" in p else "weight" for p in parts}
+            category = next(iter(kinds)) if len(kinds) == 1 else "mixed"
+            score = sum(scores[i] for i in indices) / size
+            ranked.append((-score, size, key, category, group))
+    # Include distinct families before spending the whole round on one projection type.
+    ranked.sort(key=lambda item: item[:3])
+    first = {}
+    for item in ranked:
+        first.setdefault(item[3], item)
+    leaders = [first[k] for k in ("weight", "head", "neuron", "mixed") if k in first]
+    ordered = leaders + [item for item in ranked if item is not first[item[3]]]
+    return groups + [item[-1] for item in ordered[:limit]]
+
+
+def scheduled(plan, baseline, results):
+    tests = singles(plan, baseline)
+    yield from tests
+    # collect appends each single measurement to results before the search runs.
+    yield from combinations_for(plan, tests, results)
+
+
+def experiments(plan, baseline, results=()):
+    return list(scheduled(plan, baseline, results))
+
+
 def trial_key(edit):
     return tuple(edit[k] for k in ("tensor", "start", "count", "op", "value"))
+
+
+def intervention_key(test):
+    if "combine" in test:
+        return "joint", tuple(sorted(intervention_key(p) for p in weights.parts(test)))
+    if "ablate" in test:
+        candidate = test["ablate"]
+        return "mask", component(candidate), candidate["width"]
+    return "trial", trial_key(test["edit"])
 
 
 def measurement_key(pair, test):
     prompts = pair["prompt"], pair["control"]
     if not test or "screen" in test:
         return prompts, "baseline", bool(test and test.get("screen"))
-    if "ablate" in test:
-        candidate = test["ablate"]
-        return prompts, "mask", component(candidate), candidate["width"]
-    return prompts, "trial", trial_key(test["edit"])
+    return prompts, intervention_key(test)
+
+
+def label(test):
+    descriptions = []
+    for part in weights.parts(test):
+        if "edit" in part:
+            e = part["edit"]
+            descriptions.append(
+                f"Temporary trial · {e['tensor']} [{e['start']}:{e['start'] + e['count']}] "
+                f"· {e['op']} {e['value']}"
+            )
+        else:
+            c = part["ablate"]
+            descriptions.append(f"Masked {c['projection']} · {c['kind']} {c['index']}")
+    prefix = "Combined · " if len(descriptions) > 1 else ""
+    return prefix + " + ".join(descriptions)
 
 
 def saved_measurements(rounds, current):
@@ -335,11 +439,28 @@ def work_left(round_data, saved):
             if match:
                 baseline = match[1]
             else:
-                count += 1 + 2 * plan.get("top_k", int(plan["intervene"]))
+                dynamic = 2 * plan.get("top_k", int(plan["intervene"]))
+                count += 1 + dynamic
                 screens += int(screen)
                 baseline = {"candidates": []}
-        for test in experiments(plan, baseline)[len(row.get("tests", [])) :]:
-            count += measurement_key(pair, test) not in saved
+                if dynamic:
+                    fixed = len(singles(plan, baseline))
+                    joint = int(plan.get("joint", False))
+                    pool = fixed + dynamic
+                    possible = comb(pool, 2) + comb(pool, 3) - (joint if fixed <= 3 else 0)
+                    count += fixed + joint + min(plan.get("search_k", 0), possible)
+                    continue
+        tests = singles(plan, baseline)
+        observed = list(row.get("tests", []))
+        unknown = False
+        for test in tests[len(observed):]:
+            match = saved.get(measurement_key(pair, test))
+            count += not match
+            unknown |= not match
+            observed.append(match[1] if match else {"max_abs_logit_delta": [0, 0]})
+        groups = combinations_for(plan, tests, observed)
+        for test in groups[len(observed) - len(tests):]:
+            count += unknown or measurement_key(pair, test) not in saved
     return count, screens
 
 
@@ -360,6 +481,8 @@ def experiment_key(plan):
         plan.get("top_k", int(plan["intervene"])),
         sorted(component(c) for c in plan.get("targets", [])),
         sorted(trial_key(t) for t in plan["trials"]),
+        plan.get("joint", False),
+        plan.get("search_k", 0),
     )
 
 
@@ -515,24 +638,19 @@ def collect(session, rounds, current, measure, ui):
     saved = saved_measurements(rounds, current) if current.get("automatic") else {}
 
     def compare(index, pair, test):
-        label = "matched interview"
+        action = "matched interview"
         if test and test.get("screen"):
-            label = "matched interview and rapid screen of up to 8 components"
+            action = "matched interview and rapid screen of up to 8 components"
         elif test:
-            if "edit" in test:
-                edit = test["edit"]
-                label = f"temporary weight trial · {edit['tensor']} · {edit['op']} {edit['value']}"
-            else:
-                c = test["ablate"]
-                label = f"temporarily zeroing {c['projection']} · {c['kind']} {c['index']}"
-        label = f"Pair {index + 1} of {len(plan['pairs'])} · {label}"
+            action = label(test)
+        description = f"Pair {index + 1} of {len(plan['pairs'])} · {action}"
         prior = saved.get(measurement_key(pair, test))
         if prior:
             number, result = prior
             source = result.get("reused_from", number)
-            ui.say(f"{label} · reused from round {source}")
+            ui.say(f"{description} · reused from round {source}")
             return {k: v for k, v in result.items() if k != "experiment"} | {"reused_from": source}
-        ui.say(label)
+        ui.say(description)
         return measure([pair["prompt"], pair["control"]], test)
 
     for index, pair in enumerate(plan["pairs"]):
@@ -555,14 +673,15 @@ def collect(session, rounds, current, measure, ui):
                     f"activation RMS difference {c['rms_difference']:.5g}{screen}"
                 )
         row = results[index]
-        tests = experiments(plan, row["baseline"])
-        for test in tests[len(row["tests"]) :]:
+        for position, test in enumerate(scheduled(plan, row["baseline"], row["tests"])):
+            if position < len(row["tests"]):
+                continue
             if ui.paused.is_set():
                 return
             observed = compare(index, pair, test)
             row["tests"].append({"experiment": test, **observed})
             save(session / "investigations.json", rounds)
-            if "edit" in test and "reused_from" not in observed:
+            if "changed_weights" in observed and "reused_from" not in observed:
                 ui.say(
                     f"Changed {observed['changed_weights']} weights in memory. Original values restored."
                 )
@@ -644,7 +763,7 @@ def evidence(rounds, *, full_replies=False):
         "known_targets": list(known.values())[:48],
         "recent_weight_trials": [
             {
-                "edit": t["experiment"]["edit"],
+                **t["experiment"],
                 "changed_weights": t["changed_weights"],
                 "target_reply_changed": t["answers"][0] != row["baseline"]["answers"][0],
                 "control_reply_changed": t["answers"][1] != row["baseline"]["answers"][1],
@@ -652,10 +771,14 @@ def evidence(rounds, *, full_replies=False):
             for r in finished[-4:]
             for row in r["results"]
             for t in row["tests"]
-            if "edit" in t["experiment"]
+            if "changed_weights" in t
         ][-12:],
         "discussion": latest["discussion"][-6:],
         "expected": plan["expected"],
+        "recent_validations": [
+            dict(edits=record["validation"]["candidate"]["edits"], outcome=record["validation"]["summary"])
+            for record in finished[-4:] if "summary" in record.get("validation", {})
+        ],
         "prior_assessments": [
             excerpt(r["assessment"]["evidence"], 1000) for r in finished[:-1][-3:] if "assessment" in r
         ],

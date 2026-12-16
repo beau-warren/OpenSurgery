@@ -417,6 +417,8 @@ def checked_answer(result):
 
 def checked_comparison(result, experiment):
     """Only complete, replayable comparison records can be saved for resume."""
+    from . import weights
+
     if not isinstance(result, dict):
         raise ValueError("Patient returned an invalid comparison")
     if result.get("error"):
@@ -435,9 +437,10 @@ def checked_comparison(result, experiment):
         if not isinstance(delta, list) or len(delta) != 2 or not all(map(magnitude, delta)):
             raise ValueError("Missing or invalid next-token measurements")
         row = {"answers": answers, "max_abs_logit_delta": delta}
-        if "edit" in experiment:
+        edits = [part["edit"] for part in weights.parts(experiment) if "edit" in part]
+        if edits:
             changed = result.get("changed_weights")
-            if type(changed) is not int or not 0 <= changed <= experiment["edit"]["count"]:
+            if type(changed) is not int or not 0 <= changed <= sum(e["count"] for e in edits):
                 raise ValueError("Invalid temporary weight change count")
             row["changed_weights"] = changed
         return row
@@ -705,6 +708,18 @@ class Remote:
                     proc.kill()
 
     @contextlib.contextmanager
+    def interviews(self):
+        """One request per completed batch, without any shared chat history."""
+        with self._patient_stream("patient.py", 360) as request:
+            def ask(prompts):
+                replies = request({"prompts": prompts})
+                if not isinstance(replies, list) or not 1 <= len(replies) <= len(prompts):
+                    raise ValueError("Patient returned an invalid interview batch")
+                return replies
+
+            yield ask
+
+    @contextlib.contextmanager
     def conversation(self, *, remember_history=True):
         history = []
         with self._patient_stream("patient.py", 180) as request:
@@ -722,8 +737,11 @@ class Remote:
     @contextlib.contextmanager
     def investigation(self):
         with self._patient_stream("probes.py", 360) as request:
-            def measure(prompts, experiment):
-                result = request({"prompts": prompts, "experiment": experiment})
+            def measure(prompts, experiment, *, serial=False):
+                payload = {"prompts": prompts, "experiment": experiment}
+                if serial:
+                    payload["serial"] = True
+                result = request(payload)
                 return checked_comparison(result, experiment)
 
             yield measure

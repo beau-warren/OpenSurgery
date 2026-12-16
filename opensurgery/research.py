@@ -4,6 +4,7 @@ import re
 from difflib import SequenceMatcher
 from html import escape
 
+from . import investigation, validation
 from .storage import write_file
 from .surgeon import mode_label
 
@@ -191,19 +192,30 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         f"<p>{text(state['goal'])}</p><small>Hypothesis</small><p>{text(plan.get('hypothesis', 'Pending'))}</p>",
         "<h2>2. Methods</h2>",
         (
-            f'<div class="flow">{flow}</div><p class="caption">Figure 1. Session totals across all rounds. '
+            f'<div class="flow">{flow}</div><p class="caption">Figure 1. Discovery and edit totals across all rounds. '
             "A quick test masks a single component and measures the immediate prediction. "
-            "A full test generates answers to both prompts. Totals exclude reused measurements.</p>"
+            "A full test generates answers to both prompts. Totals exclude reused measurements and validation.</p>"
         ),
         (
             "<p>For matched prompts we compare activity at the final input token across layers. "
             "We rank attention heads and individual units by differences in activation strength. "
-            "A temporary mask isolates a component during generation without saving a weight change. "
-            "This can reveal sensitivity, but cannot establish that the component alone causes a behavior.</p>"
+            "Temporary masks can isolate individual components or groups during generation. "
+            "A large prediction shift indicates sensitivity. We need the actual answers to judge quality.</p>"
         ),
         "<h2>3. Mechanistic evidence</h2><article>",
     ]
     source = replay.get("round") or plan.get("investigation_round")
+    for index, previous in enumerate(rounds, 1):
+        check = previous.get("validation", {})
+        if index != source and "summary" in check:
+            parts.append(
+                f"<details><summary>Round {index} · {text(check['summary'])}</summary>"
+            )
+            for number, edit in enumerate(check["candidate"]["edits"], 1):
+                parts.append(f"<p>{text(describe_edit(edit, number))}</p>")
+            for grade in check["grades"]:
+                parts.append(f"<p>{text(grade['reason'])}</p>")
+            parts.append("</details>")
     if source and 1 <= source <= len(rounds):
         r = rounds[source - 1]
         proposal = r["proposal"]
@@ -226,16 +238,9 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
             if source_round := row["baseline"].get("reused_from"):
                 parts.append(f"<p>Pair {i} · baseline reused from round {text(source_round)}</p>")
             for test in row["tests"]:
-                exp = test["experiment"]
-                if "ablate" in exp:
-                    c = exp["ablate"]
-                    label = f"Masked {c['projection']} · {c['kind']} {c['index']}"
-                else:
-                    edit = exp["edit"]
-                    label = (
-                        f"Temporary trial · {edit['tensor']} [{edit['start']}:{edit['start'] + edit['count']}] "
-                        f"· {edit['op']} {edit['value']} · {test['changed_weights']} values changed and restored"
-                    )
+                label = investigation.label(test["experiment"])
+                if "changed_weights" in test:
+                    label += f" · {test['changed_weights']} values changed and restored"
                 if source_round := test.get("reused_from"):
                     label += f" · reused from round {source_round}"
                 delta = test["max_abs_logit_delta"]
@@ -248,6 +253,25 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
                     f"Largest next-token score shift · target {delta[0]:.4g} ({changed[0]} reply) · "
                     f"control {delta[1]:.4g} ({changed[1]} reply)</p>"
                 )
+        check = r.get("validation", {})
+        if "grades" in check:
+            parts.extend([
+                "<h3>Fresh validation before approval</h3>",
+                f"<p>{text(check['summary'])} These temporary trials used separate prompts. "
+                "They do not replace held-out evaluation.</p>",
+            ])
+            for n, (pair, original, trial, side) in enumerate(validation.comparisons(check), 1):
+                grade = check["grades"][n - 1]
+                parts.append(
+                    f"<p>Pair {n} · temporary edits were {text(side)} · "
+                    f"target preference {text(grade['target'])} · control preference {text(grade['control'])}"
+                    f"<br>{text(grade['reason'])}</p>"
+                )
+                parts.extend(response_table([
+                    dict(pair=n, role=role, prompt=pair[key], rubric=pair["rubric"],
+                         original=original["answers"][i], edited=trial["answers"][i])
+                    for i, (role, key) in enumerate((("target", "prompt"), ("control", "control")))
+                ]))
     if plan.get("stop_reason"):
         parts.append(f"<small>Reason to stop</small><p>{text(plan['stop_reason'])}</p>")
     for key, label in (("components", "Where"), ("information_flow", "How it might work")):

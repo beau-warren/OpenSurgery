@@ -13,6 +13,27 @@ from safetensors import safe_open
 
 DTYPES = {"F16": "<f2", "BF16": ml_dtypes.bfloat16, "F32": "<f4", "F64": "<f8"}
 BLOCK = 262144
+MAX_SLICE = 4096
+
+
+def parts(experiment):
+    """Keep the original single-intervention wire format and saved records readable."""
+    items = experiment.get("combine", [experiment])
+    if (
+        not isinstance(items, list)
+        or not (2 if "combine" in experiment else 1) <= len(items) <= 32
+        or any(not isinstance(i, dict) or set(i) not in ({"edit"}, {"ablate"}) for i in items)
+    ):
+        raise ValueError("Invalid intervention group")
+    return items
+
+
+def overlaps(a, b):
+    return (
+        a["tensor"] == b["tensor"]
+        and a["start"] < b["start"] + b["count"]
+        and b["start"] < a["start"] + a["count"]
+    )
 
 
 def header(path):

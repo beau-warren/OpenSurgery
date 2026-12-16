@@ -1,5 +1,6 @@
 """Isolated JSON-lines text inference. This process has no command or tool dispatcher."""
 
+import gc
 import json
 import sys
 
@@ -41,6 +42,25 @@ def prepare_input(tokenizer, model, prompt, tokens, history=()):
     return batch, min(tokens, context - batch.input_ids.shape[1])
 
 
+def decode(tokenizer, model, generated, tokens, norms):
+    stop_ids = model.generation_config.eos_token_id
+    if stop_ids is None:
+        stop_ids = tokenizer.eos_token_id
+    if isinstance(stop_ids, int):
+        stop_ids = [stop_ids]
+    # Generation pads finished rows until the slowest row stops.
+    generated = generated.cpu()
+    stop = next((i for i, token in enumerate(generated.tolist()) if token in (stop_ids or ())), None)
+    if stop is not None:
+        generated = generated[: stop + 1]
+    return {
+        "answer": tokenizer.decode(generated, skip_special_tokens=True),
+        "layer_rms": norms,
+        "finish_reason": "stop" if stop is not None or len(generated) < tokens else "length",
+        "generated_tokens": len(generated),
+    }
+
+
 def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=()):
     batch, tokens = prepare_input(tokenizer, model, prompt, tokens, history)
     prompt_length = batch.input_ids.shape[1]
@@ -53,34 +73,90 @@ def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=()):
         ids = model.generate(
             **batch, do_sample=False, max_new_tokens=tokens, pad_token_id=tokenizer.eos_token_id
         )
-    generated = ids[0, prompt_length:]
-    stop_ids = model.generation_config.eos_token_id
-    if stop_ids is None:
-        stop_ids = tokenizer.eos_token_id
-    if isinstance(stop_ids, int):
-        stop_ids = [stop_ids]
-    stopped = len(generated) < tokens or generated[-1].item() in (stop_ids or [])
-    return {
-        "answer": tokenizer.decode(generated, skip_special_tokens=True),
-        "layer_rms": norms,
-        "finish_reason": "stop" if stopped else "length",
-        "generated_tokens": len(generated),
-    }
+    return decode(tokenizer, model, ids[0, prompt_length:], tokens, norms)
+
+
+def capacity(model, length, requested):
+    """Reserve workspace for prefill and sampling in addition to the full KV cache."""
+    if torch.device(model.device).type != "cuda":
+        return requested
+    config = model.config
+    heads = getattr(config, "num_attention_heads", 0)
+    layers = getattr(config, "num_hidden_layers", 0)
+    if not heads or not layers or not getattr(config, "hidden_size", 0):
+        return 1
+    width = getattr(config, "head_dim", None) or config.hidden_size // heads
+    kv_heads = getattr(config, "num_key_value_heads", None) or heads
+    cache = 2 * layers * kv_heads * width * length * max(2, model.dtype.itemsize)
+    free, _ = torch.cuda.mem_get_info(model.device)
+    return max(1, min(requested, int(free * 0.65) // (cache + 256 * 1024**2)))
+
+
+def padded_generation(tokenizer, model, rows, tokens):
+    length = max(row.input_ids.shape[1] for row in rows)
+    pad = tokenizer.eos_token_id
+    if pad is None:
+        pad = tokenizer.pad_token_id or 0
+    batch = {}
+    for key in rows[0]:
+        batch[key] = torch.cat(
+            [
+                torch.nn.functional.pad(
+                    row[key],
+                    (length - row.input_ids.shape[1], 0),
+                    value=pad if key == "input_ids" else 0,
+                )
+                for row in rows
+            ]
+        )
+    ids = model.generate(**batch, do_sample=False, max_new_tokens=tokens, pad_token_id=pad)
+    if len(ids) != len(rows):
+        raise ValueError("Expected a single generated answer per interview question")
+    return [decode(tokenizer, model, row[length:], tokens, []) for row in ids]
+
+
+@torch.inference_mode()
+def interview_batch(tokenizer, model, prompts, tokens=2048):
+    """Return a completed prefix. The caller checkpoints it before asking for more."""
+    if not 1 <= len(prompts) <= 16:
+        raise ValueError("Expected 1 to 16 independent prompts")
+    rows = []
+    budget = None
+    for prompt in prompts:
+        row, limit = prepare_input(tokenizer, model, prompt, tokens)
+        if "attention_mask" not in row or any(v.shape != row.input_ids.shape for v in row.values()):
+            break
+        if rows and (limit != budget or row.keys() != rows[0].keys()):
+            break
+        budget = limit
+        rows.append(row)
+    if len(rows) > 1:
+        length = max(row.input_ids.shape[1] for row in rows)
+        size = capacity(model, length + budget, len(rows))
+        while size > 1:
+            try:
+                return padded_generation(tokenizer, model, rows[:size], budget)
+            except torch.cuda.OutOfMemoryError:
+                size //= 2
+            # Release the exception traceback before reclaiming temporary allocations.
+            gc.collect()
+            if torch.device(model.device).type == "cuda":
+                torch.cuda.empty_cache()
+    return [generate(tokenizer, model, prompts[0], tokens)]
 
 
 if __name__ == "__main__":
     tok, net = load("/patient", "cuda")
     for line in sys.stdin:
         request = json.loads(line)
-        print(
-            json.dumps(
-                generate(
-                    tok,
-                    net,
-                    request["prompt"],
-                    trace=request.get("trace", False),
-                    history=request.get("history", []),
-                )
-            ),
-            flush=True,
-        )
+        if "prompts" in request:
+            response = interview_batch(tok, net, request["prompts"])
+        else:
+            response = generate(
+                tok,
+                net,
+                request["prompt"],
+                trace=request.get("trace", False),
+                history=request.get("history", []),
+            )
+        print(json.dumps(response), flush=True)

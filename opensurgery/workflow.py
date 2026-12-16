@@ -151,18 +151,15 @@ def surgery(session, state, cloud, quote, ssh, pause, transport=Remote):
         audit_report(session, state)
 
 
-def cases(path, training, *, baselines=(), investigations=()):
-    raw = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    if not raw or len(raw) > 100:
-        raise ValueError("Use a held-out JSONL suite with 1 to 100 cases")
-    seen = set()
+def normalize(text):
+    return " ".join(text.casefold().split())
 
-    def normalize(text):
-        return " ".join(text.casefold().split())
 
+def observed_prompts(training, baselines, investigations):
     training_values = {normalize(q["prompt"]) for run in baselines for q in run["questions"]}
     for record in investigations:
-        for pair in record["proposal"]["pairs"]:
+        pairs = record["proposal"]["pairs"] + record.get("validation", {}).get("pairs", [])
+        for pair in pairs:
             training_values.update(normalize(pair[k]) for k in ("prompt", "control"))
 
     def collect(value):
@@ -180,6 +177,15 @@ def cases(path, training, *, baselines=(), investigations=()):
             collect(json.loads(row))
         except ValueError:
             collect(row)
+    return training_values
+
+
+def cases(path, training, *, baselines=(), investigations=()):
+    raw = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    if not raw or len(raw) > 100:
+        raise ValueError("Use a held-out JSONL suite with 1 to 100 cases")
+    seen = set()
+    training_values = observed_prompts(training, baselines, investigations)
     for case in raw:
         if not isinstance(case, dict) or not all(
             isinstance(case.get(k), str) and case[k].strip() for k in ("prompt", "rubric", "category")
@@ -513,22 +519,24 @@ def audit_report(session, state):
                         f"activation RMS difference {c['rms_difference']:.6g}{screen}"
                     )
                 for test in row["tests"]:
-                    trial = test["experiment"]
-                    if "ablate" in trial:
-                        c = trial["ablate"]
-                        operation = f"zero {c['kind']} {c['index']} in `{c['projection']}`"
-                    else:
-                        e = trial["edit"]
-                        operation = (
-                            f"temporary trial on `{e['tensor']}` [{e['start']}:{e['start'] + e['count']}] "
-                            f"· {e['op']} {e['value']} · {test['changed_weights']} values changed and restored"
-                        )
+                    operation = investigation.label(test["experiment"])
+                    if "changed_weights" in test:
+                        operation += f" · {test['changed_weights']} values changed and restored"
                     if source := test.get("reused_from"):
                         operation += f" · reused from round {source}"
                     differences = test["max_abs_logit_delta"]
                     rows.append(
                         f"- {operation} · maximum absolute next-token logit change "
                         f"{differences[0]:.6g} on target and {differences[1]:.6g} on control"
+                    )
+            check = record.get("validation", {})
+            if "grades" in check:
+                rows.append("\n" + check["summary"] + "\n")
+                for n, grade in enumerate(check["grades"], 1):
+                    rows.append(
+                        f"- Pair {n} · temporary edits were {check['order'][n-1]} · "
+                        f"preferred target {grade['target']} · preferred control {grade['control']} "
+                        f"· {grade['reason']}"
                     )
             if "assessment" in record:
                 if reviewer := record.get("reviewer"):

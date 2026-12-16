@@ -13,7 +13,7 @@ from pathlib import Path
 from . import team
 from .investigation import ask_with_inspection, checked_reply, measured_tensors
 from .storage import HOME, read, save
-from .weights import validate
+from .weights import MAX_SLICE, overlaps, validate
 
 PROVIDERS = {
     "OpenAI": ("OPENAI_API_KEY", "https://api.openai.com/v1"),
@@ -425,7 +425,9 @@ class Surgeon:
             "Use discrepancies to form hypotheses; they do not establish a causal weight location. "
             "When investigations are supplied, assess the hypothesis against each matched control and "
             "rubric. Compare the unmodified replies with independent ablations and temporary weight "
-            "trials. The shortlist contains activation differences. Optional screen_delta values "
+            "trials. Compare each combine result with its constituent single tests to identify "
+            "interactions. A joint mask effect does not prove a weight edit will work. "
+            "The shortlist contains activation differences. Optional screen_delta values "
             "are maximum absolute next-token logit changes on target and control, respectively, "
             "from short masking tests. Only tests with regenerated answers measure reply changes. "
             "An activation difference or logit change alone cannot establish improvement. "
@@ -444,6 +446,8 @@ class Surgeon:
         )
         if state.get("automatic_research"):
             instruction += (
+                f" Propose disjoint slices of at most {MAX_SLICE} weights per edit. The harness "
+                "will independently test your exact edits together on fresh pairs before approval. "
                 " When edits is empty, include next_test describing a distinct follow-up experiment, "
                 "candidate coordinates and controls. If this approach failed, explain why and "
                 "explore another testable hypothesis within the same goal. The next round may run "
@@ -466,8 +470,13 @@ class Surgeon:
         for field in ("hypothesis", "evidence"):
             if not isinstance(plan.get(field), str) or not plan[field].strip():
                 raise ValueError(f"The {field} field must contain text, even when edits is empty.")
-        for edit in plan["edits"]:
+        for index, edit in enumerate(plan["edits"]):
             validate(edit, selected)
+            if automatic and (
+                edit["count"] > MAX_SLICE
+                or any(overlaps(edit, prior) for prior in plan["edits"][:index])
+            ):
+                raise ValueError(f"Choose disjoint validation slices of at most {MAX_SLICE} weights each")
         decision = dict(
             hypothesis=plan["hypothesis"],
             evidence=plan["evidence"],

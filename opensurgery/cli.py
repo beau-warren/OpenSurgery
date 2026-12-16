@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, hub, investigation, research, standby, surgeon, team, updates, weights, workflow
+from . import cleanup, cloud, hub, investigation, research, standby, surgeon, team, updates, validation, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -824,6 +824,12 @@ class Workbench:
             )
             if reused:
                 rows.append(f"Measurements reused from earlier rounds · {reused}")
+            groups = sum("combine" in t["experiment"] for row in results for t in row["tests"])
+            if groups:
+                rows.append(f"Combined interventions · {groups}")
+            check = record.get("validation", {})
+            if check and "summary" not in check:
+                rows.append(f"Fresh validation · {len(check.get('results', []))}/4 comparisons saved")
             rows.append(record["proposal"]["hypothesis"])
             for batch, report in record.get("specialists", {}).items():
                 rows.append(f"Specialist reviews · batch {batch} · " + ", ".join(report["reviews"]))
@@ -1057,14 +1063,25 @@ class Workbench:
                 raise InputCancelled("Baseline cancelled")
             state["mode"] = "Patient baseline"
             save(self.session / "session.json", state)
-            with remote.conversation(remember_history=False) as ask:
-                for q in pending:
+            with remote.interviews() as ask:
+                while pending:
                     if self.ui.paused.is_set():
                         raise InputCancelled("Baseline paused")
-                    q["patient_answer"] = ask(q["prompt"])
-                    q["finish_reason"] = "stop"
-                    save(path, runs)
-                    self.ui.say(f"{q['prompt']}\nPatient · {q['patient_answer']}")
+                    answers = ask([q["prompt"] for q in pending[:16]])
+                    self.ui.say(f"Patient interview · batch of {len(answers)}")
+                    incomplete = None
+                    for result in answers:
+                        q = pending.pop(0)
+                        try:
+                            q["patient_answer"] = cloud.checked_answer(result)
+                        except ValueError as error:
+                            incomplete = str(error)
+                            continue
+                        q["finish_reason"] = "stop"
+                        save(path, runs)
+                        self.ui.say(f"{q['prompt']}\nPatient · {q['patient_answer']}")
+                    if incomplete:
+                        raise ValueError(incomplete + " Completed replies in this batch are saved.")
             state["mode"] = "Surgeon review"
             save(self.session / "session.json", state)
             if self.ui.paused.is_set():
@@ -1113,7 +1130,10 @@ class Workbench:
                 context=context,
                 catalog=catalog,
                 files=files,
-                held_out=held_out,
+                held_out=held_out + [
+                    pair[k] for record in rounds for pair in record.get("validation", {}).get("pairs", [])
+                    for k in ("prompt", "control")
+                ],
                 engine=engine,
                 ui=self.ui,
                 pick=self.pick,
@@ -1146,7 +1166,8 @@ class Workbench:
             save(path, rounds)
             if self.ui.paused.is_set():
                 return
-            self.ui.say("Measurements saved. The surgeon is reviewing the results…")
+            if "validation" not in current:
+                self.ui.say("Measurements saved. The surgeon is reviewing the results…")
             planning = dict(
                 state,
                 files=files,
@@ -1159,7 +1180,41 @@ class Workbench:
                 ),
                 evaluation=workflow.grade_summary(self.session, state),
             )
-            proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
+            check = current.get("validation")
+            if check is None:
+                proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
+                if automatic and proposal["edits"]:
+                    check = current["validation"] = dict(candidate=proposal, surgeon=state["surgeon"])
+                    save(path, rounds)
+            if check is not None:
+                if self.ui.paused.is_set():
+                    return
+                if "pairs" not in check:
+                    excluded = workflow.observed_prompts(
+                        state.get("training"), read(self.session / "baselines.json", []), rounds
+                    )
+                    check.update(validation.prepare(engine, state["goal"], excluded.union(held_out), self.ui))
+                    save(path, rounds)
+                pending = validation.remaining(check)
+                if pending:
+                    minutes = pending * investigation.MINUTES_PER_COMPARISON
+                    remote = self.staged_worker(state, "investigation", minutes)
+                    if remote is None:
+                        return
+                    if measure is None:
+                        measure = resources.enter_context(remote.investigation())
+                    state["mode"] = "Validating proposed edits"
+                    save(self.session / "session.json", state)
+                    validation.compare(check, measure, lambda: save(path, rounds), self.ui)
+                    state["mode"] = "Surgeon review"
+                    save(self.session / "session.json", state)
+                if self.ui.paused.is_set():
+                    return
+                if "grades" not in check:
+                    validation.assess(engine, state["goal"], check, self.ui)
+                    check["reviewer"] = state["surgeon"]
+                    save(path, rounds)
+                proposal = validation.decision(check)
             proposal["investigation_round"] = next(i for i, r in enumerate(rounds, 1) if r is current)
             workflow.save_plan(self.session, state, proposal)
             current.update(status="reviewed", assessment=proposal, reviewer=state["surgeon"])
