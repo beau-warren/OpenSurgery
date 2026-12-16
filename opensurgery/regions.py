@@ -1,4 +1,4 @@
-"""Disjoint experiments and independent review for automatic Ultra rounds."""
+"""Disjoint experiments and independent review for automatic team rounds."""
 
 import errno
 import json

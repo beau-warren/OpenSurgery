@@ -18,7 +18,6 @@ KEYS = {
     "LAMBDA_API_KEY": ("Lambda", "LAMBDA_KEY"),
     "OPENAI_API_KEY": ("OpenAI",),
     "GEMINI_API_KEY": ("Gemini",),
-    "XAI_API_KEY": ("Grok / xAI",),
 }
 
 

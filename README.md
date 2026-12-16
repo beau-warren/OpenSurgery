@@ -38,24 +38,29 @@ The transcript shows the surgeon’s questions and explanations in white and the
 | Setting | When to use it |
 | --- | --- |
 | `/surgeon` → `/subscriptions` | Sign in to a supported provider or enter your own surgeon API key. Choose a model with `/surgeon model`. |
-| `/surgeon` → `/surgeon mode` | Choose a mode for new sessions or a saved session. Changing the mode preserves the current plan and measurements. |
+| `/surgeon` → `/surgeon mode` | Set the default for new sessions or update a saved session. Changing only the mode preserves the current plan and measurements. |
 | `/settings` → `/tool APIs` | Add a Lambda key for GPU work, a Hugging Face token for restricted downloads or private publication, or a GitHub token for private updates. |
 | `/settings` → `/GPU budget` | Set a default or session budget in USD per rental. Confirm or change it when starting a session or reviewing a quote. |
-| `/settings` → `/agent limit` | Set the maximum number of simultaneous Ultra subagents for new sessions or for a selected or saved session. |
+| `/settings` → `/agent limit` | Set the maximum number of simultaneous subagents for new sessions or for a selected or saved session. |
 
 Key entry is masked. Saved API keys are plain text in the local `.env` file with owner-only permissions. Account data, model files, SSH keys, transcripts and reports live under `.opensurgery/`. Both locations are excluded from Git. Keep them private. The surgeon provider receives goal text, selected examples, model samples and relevant patient replies. Use data you have permission to share.
 
 ## Choose who reviews the evidence
 
-**Single surgeon** is the default, including for sessions saved before the mode selector was added. OpenSurgery disables delegation in its Open Interpreter requests. For supported OpenAI subscription models, you can choose a reasoning level such as Max while keeping one surgeon.
+Open `/surgeon model`. Choose **Single surgeon** (the default) or **Lead + sub-agent team**, then **OpenAI** or **Gemini**, then a model. OpenSurgery reuses your account preference when available. The model menu shows the account method. Choose **Change account method…** to switch when multiple methods are available. On first use you may need to sign in or enter a key before the catalog loads.
 
-For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Select a model that advertises Ultra and choose **Ultra · lead surgeon with subagents**.
+| Provider | Single surgeon | Lead + sub-agent team |
+| --- | --- | --- |
+| OpenAI | Subscription or API key. Compatible subscription models also offer reasoning levels such as Max. | Subscription models that list Ultra in the account catalog. |
+| Gemini | API key, signed-in Antigravity CLI, or manual browser handoff. | Gemini text models from the API or Antigravity CLI catalog. |
 
-Open `/agent limit` and enter **0–50** after **Lead +**. The default is **Lead + 4**. With **Lead + 6**, the lead can work alone or use up to six subagents at once. Entering `0` keeps Ultra reasoning and turns off delegation. This setting leaves Single surgeon unchanged.
+For Gemini, use `/subscriptions` → **Gemini** → **Update API key** for the [Gemini API](https://ai.google.dev/gemini-api/docs/api-key). For subscription access, install [Antigravity CLI](https://antigravity.google/docs/cli/headless/) with streaming JSON input and output, then choose **Subscription sign-in**. Sign in inside the workbench's separate account environment and exit the CLI. Browser handoff requires you to paste each reply and is available only in single mode. Team selection requires a working model catalog. If the catalog is unavailable, check your sign-in and retry.
 
-During a running Ultra session, press **F4** to adjust the cap while the surgeon works. You can also use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The new cap applies to the next surgeon request. Work underway finishes with its original cap. The GPU keeps running.
+Open `/agent limit` and enter **0–50** after **Lead +**. The default is **Lead + 4**. With **Lead + 6**, the lead can work alone or use up to six subagents at once. Entering `0` turns off delegation and specialist work. This setting leaves Single surgeon unchanged.
 
-During its own requests the lead decides when to delegate and what to assign. Automatic Ultra research also schedules independent experiments and reviews within the same concurrency limit. **Lead + 50** permits up to 50 simultaneous specialists. The amount of work, available layers, remaining rental budget and provider limits determine how many can participate. A higher cap can increase subscription usage and time spent waiting for requests. Use **Lead + 0** to disable delegation.
+During a running team session, press **F4** to adjust the cap while the surgeon works. You can also use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The new cap applies to new requests. Work underway finishes with its original cap. The GPU keeps running.
+
+The OpenAI Ultra lead uses its engine's delegation tools. A Gemini lead can request one group of independent specialists per turn. OpenSurgery sends each assignment to the selected Gemini model separately, then returns the reports to the lead for a final answer. Specialists cannot delegate further. Both teams also run regional experiments and independent reviews during automatic research. Each request can consume subscription allowance or incur API charges. Actual concurrency depends on available work, the rental budget and provider limits.
 
 Once the lead's tests are complete, the workbench assigns disjoint groups of up to four layers across the early, middle and late parts of supported models. It excludes layers already tested in the current round and favors less explored layers. Each specialist receives one matched prompt pair and its own shortlist, excluding previously screened or tested components on this goal and checkpoint. It chooses up to two components for individual and joint testing and may propose one reversible weight trial in its assigned projections. The workbench checks the proposal and runs the tests on the existing patient. Specialists have no shell, cloud or checkpoint-writing tools.
 

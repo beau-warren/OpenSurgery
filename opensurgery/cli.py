@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, hub, investigation, regions, research, standby, surgeon, team, updates, validation, weights, workflow
+from . import cleanup, cloud, gemini, hub, investigation, regions, research, standby, surgeon, team, updates, validation, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -29,6 +29,8 @@ from .storage import (
 from .terminal import BLURB, IDLE_SHUTDOWN, MENU, PATIENT, SURGEON, InputCancelled, Terminal, status_rows
 
 KEEP_GPU = "Pause and exit · keep GPU running"
+SINGLE = "Single surgeon"
+LEAD = "Lead + sub-agent team"
 
 
 class Workbench:
@@ -46,6 +48,8 @@ class Workbench:
         self.quote = None
         self.original_staged = False
         self.prefs = read(HOME / "preferences.json", {})
+        if (self.prefs.get("surgeon") or {}).get("provider") not in surgeon.PROVIDERS:
+            self.prefs.pop("surgeon", None)
         self.ui.status = self.status
 
     def state(self):
@@ -62,7 +66,7 @@ class Workbench:
             state = self.state()
             if standby.marker(state.get("lease")) and not allow_standby:
                 raise ValueError("GPU still billing. Use /resume surgery session or /recover GPU.")
-            if (state.get("surgeon") or {}).get("reasoning_effort") != "ultra":
+            if not surgeon.uses_team(state.get("surgeon") or {}):
                 yield state
                 return
 
@@ -96,7 +100,7 @@ class Workbench:
         meter = "\n " + cloud.meter(lease) if "started_at" in lease else ""
         model = f"{selected['model']} · {surgeon.mode_label(selected)}" if selected else "—"
         agents = []
-        if selected.get("reasoning_effort") == "ultra":
+        if surgeon.uses_team(selected):
             agents = [("", "\n Agents  ")]
             limit = (state if session else self.prefs).get("reviewer_limit", team.DEFAULT_REVIEWERS)
             counts = self.agents
@@ -133,7 +137,7 @@ class Workbench:
         if counts is None and previous and previous[1]:
             total = previous[1]
             label = "subagent" if total == 1 else "subagents"
-            self.ui.say(f"Ultra · the lead spawned {total} {label} during this request.")
+            self.ui.say(f"The lead spawned {total} {label} during this request.")
 
     def update_specialists(self, active, queued):
         self.specialists = (active, queued) if active or queued else None
@@ -420,12 +424,12 @@ class Workbench:
             current = state.get("reviewer_limit", team.DEFAULT_REVIEWERS)
             scope = state["name"] if target else "Default for new sessions"
             self.ui.say(
-                f"{scope} · Ultra · Lead + {current} max. Enter the maximum simultaneous subagents. "
+                f"{scope} · Lead + {current} max. Enter the maximum simultaneous subagents. "
                 "The lead chooses how many to use and assigns their tasks. Zero keeps the lead alone."
             )
             while True:
                 value = self.ui.ask(
-                    f"Ultra subagent limit (0–{team.MAX_REVIEWERS})", str(current), prefix="Lead +"
+                    f"Team subagent limit (0–{team.MAX_REVIEWERS})", str(current), prefix="Lead +"
                 )
                 try:
                     count = team.reviewer_limit(value)
@@ -433,7 +437,7 @@ class Workbench:
                     self.ui.say(str(error), style="class:pause")
                     continue
                 self.save_reviewer_limit(path, state, count)
-                self.ui.say(f"{scope} · Ultra saved as Lead + {count}. Single surgeon stays solo.")
+                self.ui.say(f"{scope} · Team saved as Lead + {count}. Single surgeon stays solo.")
                 return
 
     def pick(self, label, options, default=None):
@@ -484,21 +488,15 @@ class Workbench:
             )
             self.ui.interactive(args, surgeon.environment(), HOME)
             return "login"
-        if browser or not shutil.which(surgeon.native_name(provider)):
+        if browser or not shutil.which("agy"):
             action = "Sign out or switch accounts" if sign_out else "Sign in or switch accounts"
             self.ui.say(
                 f"{action} at {surgeon.BROWSER[provider]}. Browser handoff uses that browser session."
             )
             return "browser"
-        env, work = surgeon.native_context(provider)
-        if provider == "Gemini":
-            self.ui.say(
-                "In Gemini, use /logout to sign out or switch accounts. Exit the CLI to return here."
-            )
-            args = ["agy"]
-        else:
-            args = ["grok", "logout"] if sign_out else ["grok", "login", "--device-auth"]
-        self.ui.interactive(args, env, work)
+        env, work = surgeon.native_context()
+        self.ui.say("In Gemini, use /logout to sign out or switch accounts. Exit the CLI to return here.")
+        self.ui.interactive(["agy"], env, work)
         return "native"
 
     def subscriptions(self):
@@ -525,104 +523,156 @@ class Workbench:
                 save(HOME / "preferences.json", self.prefs)
 
     def choose_surgeon(self):
-        keys = credentials()
-        providers = list(surgeon.PROVIDERS)
-        default = next((p for p in providers if keys[surgeon.PROVIDERS[p][0]]), providers[0])
         current = (self.state().get("surgeon") if self.session else None) or self.prefs.get(
             "surgeon", {}
         )
-        provider = self.pick("Surgeon provider", providers, current.get("provider", default))
-        current = current if current.get("provider") == provider else {}
-        var = surgeon.PROVIDERS[provider][0]
-        modes = {"API key": "api"}
+        selected = self.pick_surgeon(current)
+        self.prefs.setdefault("surgeon_auth", {})[selected["provider"]] = selected["auth"]
+        self.prefs["surgeon"] = selected
+        save(HOME / "preferences.json", self.prefs)
+        self.ui.say(
+            f"Saved {selected['provider']} · {selected['model']} · {surgeon.mode_label(selected)}"
+        )
+        return selected
+
+    def pick_surgeon(self, current):
+        kind = self.pick("Surgeon mode", [SINGLE, LEAD], LEAD if surgeon.uses_team(current) else SINGLE)
+        multiple = kind == LEAD
+        if multiple:
+            self.ui.say("Specialists use your account. Set the maximum in /agent limit or with F4.")
+        providers = list(surgeon.PROVIDERS)
+        default = current.get("provider")
+        provider = self.pick(
+            "Surgeon provider", providers, default if default in providers else providers[0]
+        )
+        if current.get("provider") != provider:
+            current = {}
+        key_name = surgeon.PROVIDERS[provider][0]
+        key = credentials()[key_name]
+        sources = {}
         if provider == "OpenAI":
-            modes["Use subscription"] = "login"
-        elif shutil.which(surgeon.native_name(provider)):
-            modes["Use subscription"] = "native"
-            modes["Subscription sign-in"] = "native"
-        if provider in surgeon.BROWSER:
-            modes["Browser handoff"] = "browser"
+            sources["Use subscription"] = "login"
+        elif shutil.which("agy"):
+            sources["Use subscription"] = "native"
+        if provider == "Gemini" or not multiple:
+            sources["API key"] = "api"
+        if provider == "Gemini" and not multiple:
+            sources["Browser handoff"] = "browser"
+
         preferred = self.prefs.get("surgeon_auth", {}).get(provider)
         if current and (self.session or preferred is None):
             preferred = current.get("auth", "api")
-        default = "API key" if keys[var] else next(label for label in modes if label != "API key")
-        default = next((label for label, mode in modes.items() if mode == preferred), default)
-        auth = self.pick("Authentication", list(modes), default)
-        mode = modes[auth]
-        if mode == "api" and not keys[var]:
-            self.edit_key(var)
-            keys = credentials()
-        elif auth == "Subscription sign-in" or (mode == "login" and not surgeon.chatgpt_signed_in()):
-            self.subscription_account(provider)
+        if preferred not in sources.values():
+            preferred = "api" if key and "api" in sources.values() else None
+        if len(sources) == 1:
+            preferred = next(iter(sources.values()))
+        signed_in = False
+        if provider == "OpenAI" and preferred is None:
+            try:
+                signed_in = surgeon.chatgpt_signed_in()
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass  # The API option is still available.
+            if signed_in:
+                preferred = "login"
+        while True:
+            if preferred is None:
+                preferred = sources[self.pick("Connect " + provider, list(sources))]
+            source = next(label for label, value in sources.items() if value == preferred)
+            if preferred == "api" and not key:
+                if multiple and provider == "Gemini" and "native" not in sources.values():
+                    self.ui.say("Gemini teams need an API key or the Antigravity CLI (agy).")
+                self.edit_key(key_name)
+                key = credentials()[key_name]
+                if not key:
+                    raise ValueError(
+                        f"Configure {provider} in /subscriptions before selecting an API model."
+                    )
+            if preferred == "login" and not signed_in and not surgeon.chatgpt_signed_in():
+                self.subscription_account(provider)
+            previous = current.get("model") if current.get("auth", "api") == preferred else None
+            model, levels = self.choose_model(provider, sources, source, previous, key, multiple)
+            if model:
+                break
+            preferred = None
 
-        previous = current.get("model", "") if current.get("auth", "api") == mode else ""
-        model, levels = self.choose_model(provider, mode, previous, keys[var] if mode == "api" else None)
-        selected = dict(provider=provider, model=model, auth=mode)
-        effort = current.get("reasoning_effort") if model == previous else None
-        if levels:
-            selected = self.choose_mode(selected, levels, effort)
-        elif effort:
-            selected["reasoning_effort"] = effort
-            self.ui.say("Reasoning options unavailable. Keeping the previous surgeon mode.")
-        self.prefs.setdefault("surgeon_auth", {})[provider] = mode
-        self.prefs["surgeon"] = selected
-        save(HOME / "preferences.json", self.prefs)
+        selected = dict(provider=provider, model=model, auth=preferred)
+        if multiple:
+            if provider == "OpenAI":
+                selected["reasoning_effort"] = "ultra"
+            else:
+                selected["team"] = True
+        elif levels:
+            options = {"Model default": None}
+            options.update({label: key for key, label in surgeon.EFFORTS.items() if key in levels})
+            if len(options) > 1:
+                default = (
+                    surgeon.EFFORTS.get(current.get("reasoning_effort")) if model == previous else None
+                )
+                choice = self.pick(
+                    "Single surgeon · reasoning effort",
+                    list(options),
+                    default if default in options else "Model default",
+                )
+                if options[choice]:
+                    selected["reasoning_effort"] = options[choice]
         return selected
 
-    def choose_model(self, provider, mode, previous, key):
-        catalog = {}
+    def choose_model(self, provider, sources, source, previous, key, multiple):
+        mode = sources[source]
+        can_switch = len(sources) > 1
+        label = f"{provider} · {'Team' if multiple else 'Single'} · {source}"
+        switch = "Change account method…"
         if mode == "browser":
             self.ui.say(f"Select the model in your signed-in browser at {surgeon.BROWSER[provider]}.")
-            models = ["Choose in browser"]
-            if previous and previous not in models:
-                models.append(previous)
-            label = "Browser model or label"
+            catalog = {"Choose in browser": ()}
+            if previous:
+                catalog[previous] = ()
         else:
-            label = "Open Interpreter model catalog" if mode == "login" else f"{provider} model IDs"
-            self.ui.say(f"Loading {label}…")
-            catalog = surgeon.model_catalog(provider, mode, key)
-            models = list(catalog)
-            if not models:
-                self.ui.say(
-                    "Model catalog unavailable. Check your account in /surgeon → /subscriptions "
-                    "or enter an exact model ID."
-                )
-                label = "Exact model ID"
+            self.ui.say(f"Loading {label} models…")
+            try:
+                catalog = surgeon.model_catalog(provider, mode, key if mode == "api" else None)
+            except team.ReviewError as error:
+                self.ui.say(str(error), style="class:pause")
+                catalog = {}
+            if provider == "Gemini":
+                catalog = {
+                    name: levels for name, levels in catalog.items() if gemini.text_model(name)
+                }
+            elif multiple:
+                catalog = {name: levels for name, levels in catalog.items() if "ultra" in levels}
+        if multiple and not catalog:
+            required = (
+                "an OpenAI subscription model with Ultra"
+                if provider == "OpenAI"
+                else "a Gemini text model"
+            )
+            self.ui.say(f"No team models available. Check /subscriptions for access to {required}.")
+            if not can_switch:
+                raise ValueError("No compatible models found. Try Single surgeon or another provider.")
+            self.pick("Team models unavailable", [switch])
+            return None, ()
+        models = list(catalog)
+        if not models:
+            self.ui.say("Catalog unavailable. Enter an exact model ID or check /subscriptions.")
+            label = "Exact model ID"
         default = previous if previous in models or not models else models[0]
-        model = self.ask_required(
-            label, "Enter a model ID to select a surgeon.", default, choices=models, custom=True
-        )
-        return model, catalog.get(model, ())
-
-    def choose_mode(self, selected, levels, previous):
-        updated = dict(selected)
-        updated.pop("reasoning_effort", None)
-        single, ultra = "Single surgeon", "Ultra · lead surgeon with subagents"
-        if "ultra" in levels:
-            self.ui.say(
-                "Single surgeon works alone. The Ultra lead chooses when and what to delegate. "
-                "Set the maximum in /settings → /agent limit. Subagents use your subscription. "
-                "You still approve all checkpoint edits."
-            )
-            choice = self.pick(
-                f"Surgeon mode · {selected['model']}", [single, ultra],
-                ultra if previous == "ultra" else single,
-            )
-            if choice == ultra:
-                return dict(updated, reasoning_effort="ultra")
+        if can_switch:
+            models.append(switch)
+        if multiple:
+            model = self.pick(label, models, default)
         else:
-            self.ui.say("Ultra is unavailable for this selection. Single surgeon works alone.")
-        options = {"Model default": None}
-        options.update({label: key for key, label in surgeon.EFFORTS.items() if key in levels})
-        if len(options) > 1:
-            default = surgeon.EFFORTS.get(previous)
-            choice = self.pick(
-                "Single surgeon · reasoning effort", list(options),
-                default if default in options else "Model default",
+            model = self.ask_required(
+                label,
+                "Enter a model ID to select a surgeon.",
+                default or "",
+                choices=models,
+                custom=True,
             )
-            if options[choice]:
-                updated["reasoning_effort"] = options[choice]
-        return updated
+        if model == switch:
+            return None, ()
+        if provider == "Gemini" and mode != "browser" and not gemini.text_model(model):
+            raise ValueError("Choose a Gemini text model or enter its gemini- model ID.")
+        return model, catalog.get(model, ())
 
     def settings_target(self, setting):
         scopes = ["Default for new sessions"]
@@ -643,29 +693,38 @@ class Workbench:
             if state.get("lease"):
                 self.ui.say("Finish the current rental before changing this session’s surgeon mode.")
                 return
-            current = state.get("surgeon")
-            if not current:
-                self.choose_surgeon()
-                return
-            levels = ()
-            if current["provider"] == "OpenAI" and current.get("auth") == "login":
-                levels = surgeon.model_catalog("OpenAI", "login").get(current["model"], ())
-            if not levels:
-                self.ui.say(
-                    "No reasoning options found. For Ultra, select a compatible OpenAI subscription "
-                    "model in /surgeon model."
-                )
-                if not current.get("reasoning_effort") or self.pick(
-                    "Surgeon mode", ["Keep current setting", "Switch to single surgeon"]
-                ) == "Keep current setting":
+            previous = state.get("surgeon") or {}
+            updated = self.pick_surgeon(previous)
+            if target:
+                if not self.apply_surgeon(state, updated):
+                    self.ui.say(
+                        "This session has saved edits. Keep its current provider, account and model."
+                    )
                     return
-                updated = dict(current)
-                updated.pop("reasoning_effort")
             else:
-                updated = self.choose_mode(current, levels, current.get("reasoning_effort"))
-            state["surgeon"] = updated
+                state.setdefault("surgeon_auth", {})[updated["provider"]] = updated["auth"]
+                state["surgeon"] = updated
             save(path, state)
-            self.ui.say(f"{state.get('name', 'Default for new sessions')} · {updated['model']} · {surgeon.mode_label(updated)}")
+            self.ui.say(
+                f"{state.get('name', 'Default for new sessions')} · {updated['model']} · {surgeon.mode_label(updated)}"
+            )
+
+    @staticmethod
+    def apply_surgeon(state, selected):
+        if state.get("lease"):
+            return False
+        previous = state.get("surgeon") or {}
+        if not investigation.same_surgeon(previous, selected):
+            if state.get("steps"):
+                if previous.get("provider") in surgeon.PROVIDERS:
+                    return False
+                # Retain the edited checkpoint and historical evidence on provider retirement.
+                state.setdefault("previous_surgeons", []).append(previous)
+            else:
+                state["status"] = "New"
+                state.pop("plan", None)
+        state["surgeon"] = selected
+        return True
 
     def handoff(self, url, prompt):
         folder = self.session or HOME
@@ -681,7 +740,12 @@ class Workbench:
 
     def engine(self, state):
         return surgeon.Surgeon(
-            state["surgeon"], credentials(), self.handoff, on_agents=self.update_agents, session=state
+            state["surgeon"],
+            credentials(),
+            self.handoff,
+            on_agents=self.update_agents,
+            session=state,
+            ui=self.ui,
         )
 
     def ask_required(self, label, guidance, *args, **kwargs):
@@ -1109,7 +1173,7 @@ class Workbench:
 
     def research_rounds(self, state, engine, baseline, automatic, resources):
         path = self.session / "investigations.json"
-        adaptive = regions.SpecialistLimit()
+        adaptive = engine.adaptive
         rounds = read(path, [])
         files = hub.current_files(state)
         catalog = weights.inspect(files)
@@ -1181,7 +1245,7 @@ class Workbench:
                 automatic
                 and current.get("automatic")
                 and current["status"] == "accepted"
-                and state["surgeon"].get("reasoning_effort") == "ultra"
+                and surgeon.uses_team(state["surgeon"])
                 and engine.reviewer_limit
                 and regions.projections(catalog)
             ):
@@ -1250,7 +1314,7 @@ class Workbench:
                 discussion=workflow.surgeon_context(state),
                 investigations=investigation.evidence(
                     workflow.matching_rounds(rounds, state),
-                    full_replies=state["surgeon"].get("reasoning_effort") == "ultra",
+                    full_replies=surgeon.uses_team(state["surgeon"]),
                 ),
                 evaluation=workflow.grade_summary(self.session, state),
             )
@@ -1325,6 +1389,8 @@ class Workbench:
         with self.locked_state() as state:
             if state["lease"]:
                 raise ValueError("Recover the existing rental first")
+            if (state.get("surgeon") or {}).get("provider") not in surgeon.PROVIDERS:
+                raise ValueError("This saved provider is unavailable. Choose OpenAI or Gemini in /surgeon model.")
             if investigation_only and state["status"] != "Needs evidence":
                 self.ui.say(
                     "Use /run surgery to review the current plan. Investigations open when evidence is missing."
@@ -1823,7 +1889,7 @@ class Workbench:
             cmd = menu_label(
                 self.pick(
                     "Surgeon",
-                    ["/subscriptions", "/surgeon model", "/surgeon mode", "/chat with surgeon", "/investigate"],
+                    ["/surgeon model", "/surgeon mode", "/subscriptions", "/chat with surgeon", "/investigate"],
                 )
             )
         elif cmd == "/settings":
@@ -1865,12 +1931,7 @@ class Workbench:
             if self.session:
                 with lock(self.session):
                     s = self.state()
-                    same_model = investigation.same_surgeon(s["surgeon"], selected)
-                    if not s["lease"] and (same_model or not s["steps"]):
-                        s["surgeon"] = selected
-                        if not same_model:
-                            s["status"] = "New"
-                            s.pop("plan", None)
+                    if self.apply_surgeon(s, selected):
                         save(self.session / "session.json", s)
                     else:
                         self.ui.say(
