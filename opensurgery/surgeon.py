@@ -1,5 +1,6 @@
 """Open Interpreter inference with typed outputs. Browser handoff supports personal subscriptions."""
 
+import asyncio
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+from . import team
 from .investigation import ask_with_inspection, checked_reply, measured_tensors
 from .storage import HOME, read, save
 from .weights import validate
@@ -170,7 +172,7 @@ def parse_json(text):
 
 
 class Surgeon:
-    def __init__(self, selected, credentials, handoff=None):
+    def __init__(self, selected, credentials, handoff=None, *, on_agents=None):
         self.provider = selected["provider"]
         self.model = selected["model"]
         self.auth = selected.get("auth", "api")
@@ -181,6 +183,7 @@ class Surgeon:
         ):
             raise ValueError("Unsupported surgeon mode. Choose a supported mode in /surgeon mode.")
         self.team = self.effort == "ultra"
+        self.on_agents = on_agents
         self.keys = credentials
         self.handoff = handoff
 
@@ -247,31 +250,48 @@ class Surgeon:
             return parse_json(self.handoff(BROWSER[self.provider], prompt))
         key, url = PROVIDERS[self.provider]
         env = environment()
-        args = [
-            binary(),
-            "--no-daemon",
-            "-a",
-            "never",
-            "exec",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "-m",
-            self.model,
-            "-c",
-            'web_search="disabled"',
-            "-c",
-            "agents.enabled=true" if self.team else "agents.enabled=false",
-            "--enable" if self.team else "--disable",
-            "multi_agent",
-        ]
+        args = [binary(), "--no-daemon", "-a", "never"]
+        if self.team:
+            args.extend(
+                [
+                    "app-server",
+                    "--stdio",
+                    "--disable",
+                    "hooks",
+                    "--disable",
+                    "apps",
+                    "-c",
+                    "agents.max_depth=1",
+                    "-c",
+                    f"agents.max_concurrent_threads_per_session={TEAM_LIMIT}",
+                ]
+            )
+        else:
+            args.extend(
+                [
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "-m",
+                    self.model,
+                ]
+            )
+        args.extend(
+            [
+                "-c",
+                'web_search="disabled"',
+                "-c",
+                "agents.enabled=true" if self.team else "agents.enabled=false",
+                "--enable" if self.team else "--disable",
+                "multi_agent",
+            ]
+        )
         if self.effort:
             args.extend(["-c", f'model_reasoning_effort="{self.effort}"'])
-        if self.team:
-            args.extend(["-c", f"agents.max_concurrent_threads_per_session={TEAM_LIMIT}"])
         for feature in (
             "shell_tool",
             "unified_exec",
@@ -298,6 +318,11 @@ class Surgeon:
         with tempfile.TemporaryDirectory(dir=HOME) as tmp:
             answer = Path(tmp) / "answer"
             try:
+                if self.team:
+                    response = asyncio.run(
+                        team.review(args, tmp, env, self.model, prompt, self.on_agents, 360)
+                    )
+                    return parse_json(response)
                 result = subprocess.run(
                     [*args, "-o", str(answer), "-"],
                     input=prompt,
@@ -307,7 +332,7 @@ class Surgeon:
                     capture_output=True,
                     timeout=360,
                 )
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, TimeoutError):
                 raise ValueError(
                     "The surgeon did not answer within six minutes. Retry the request or "
                     "choose a faster setting in /surgeon mode after ending the rental."

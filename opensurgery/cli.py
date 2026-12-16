@@ -32,6 +32,7 @@ class Workbench:
     def __init__(self, ui):
         self.ui = ui
         self.session = None
+        self.agents = None
         self.download = None
         self.upload_percent = None
         self.rental_stack = None
@@ -70,6 +71,18 @@ class Workbench:
         lease = state.get("lease") or {}
         meter = "\n " + cloud.meter(lease) if "started_at" in lease else ""
         model = f"{selected['model']} · {surgeon.mode_label(selected)}" if selected else "—"
+        agents = []
+        if selected.get("reasoning_effort") == "ultra":
+            agents = [("", "\n Agents  ")]
+            counts = self.agents
+            if counts is None:
+                agents.append(("", "Idle"))
+            else:
+                active, total = counts
+                label = "reviewer" if active == 1 else "reviewers"
+                agents.append(("ansibrightgreen", f"1 lead + {active} {label}"))
+                if total != active:
+                    agents.append(("", f"  ·  {total} spawned this request"))
         return [
             ("", f" {state.get('name', 'OpenSurgery')}   ·   {status}\n"),
             *patient_line(
@@ -77,10 +90,20 @@ class Workbench:
                 download.percent() if download is not None else self.upload_percent,
                 downloading=download is not None,
             ),
+            *agents,
             ("", "\n GPU  "),
             GPU_DOTS.get(gpu, ("", "")),
             ("", f"{gpu}    Mode  {mode}{meter}"),
         ]
+
+    def update_agents(self, counts):
+        previous = self.agents
+        self.agents = counts
+        self.ui.app.invalidate()
+        if counts is None and previous and previous[1]:
+            total = previous[1]
+            label = "reviewer" if total == 1 else "reviewers"
+            self.ui.say(f"Ultra · the lead spawned {total} {label} during this request.")
 
     def update_download(self, progress):
         self.download = progress
@@ -551,7 +574,7 @@ class Workbench:
         return answer
 
     def engine(self, state):
-        return surgeon.Surgeon(state["surgeon"], credentials(), self.handoff)
+        return surgeon.Surgeon(state["surgeon"], credentials(), self.handoff, on_agents=self.update_agents)
 
     def ask_required(self, label, guidance, *args, **kwargs):
         while True:

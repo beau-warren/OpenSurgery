@@ -48,7 +48,9 @@ Key entry is masked. Saved API keys are plain text in the local `.env` file with
 
 For **Ultra**, open `/surgeon model` → **OpenAI** → **Use subscription**. Select a model that advertises Ultra and choose **Ultra · lead surgeon with subagents**. The lead can ask up to four reviewers at once to examine patient behavior, candidate mechanisms, controls or competing explanations. The lead decides when to delegate and returns one proposal. Ultra can increase subscription usage and time spent waiting on a rented GPU. The reviewers receive no separate GPU rentals or authority to save edits or upload models.
 
-The header shows the selected mode. To change an existing session before resuming it, finish any active rental, then choose `/surgeon mode` → **Saved session**. Select the session and the new mode. This leaves the default for future sessions unchanged. The research record identifies the mode used for design and review. An Ultra label indicates that delegation was available, without implying that reviewers participated in every decision.
+In Ultra mode, the **Agents** line shows who is working right now. **1 lead + 0 reviewers** means the lead is working alone. As reviewers join or finish, the line updates from Open Interpreter events. If the active count drops, the line also shows how many distinct reviewers have joined this request. A follow-up with the same reviewer counts once. The transcript records the total after requests that used reviewers. **Idle** means no surgeon request is active. The GPU can still be running experiments or billing during this time.
+
+To change an existing session before resuming it, finish any active rental, then choose `/surgeon mode` → **Saved session**. Select the session and the new mode. This leaves the default for future sessions unchanged. The research record identifies the mode used for design and review.
 
 ## Try a session
 
