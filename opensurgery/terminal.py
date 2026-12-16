@@ -9,6 +9,7 @@ from itertools import zip_longest
 from prompt_toolkit.application import Application, get_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import fragment_list_width
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer, Float, FloatContainer
@@ -72,25 +73,29 @@ MENU = [
 ]
 
 
-def patient_line(patient, surgeon, percent, *, downloading=False):
-    if percent is None:
-        return [("", f" Patient  {patient}    Surgeon  {surgeon}")]
-
+def status_rows(patient, surgeon, gpu, mode, percent, *, downloading=False):
+    """Keep Surgeon and Mode together, including when the header has to stack."""
     columns = get_app().output.get_size().columns
-    filled = percent * 8 // 100
-    direction = "DOWNLOADING" if downloading else "UPLOADING"
-    bar = f"{direction} {percent}% [{'|' * filled:<8}]"
-    patient_text = f" Patient  {patient}"
+    patient_row = [("", f" Patient  {patient}")]
+    gpu_row = [("", " GPU  "), GPU_DOTS.get(gpu, ("", "")), ("", gpu)]
     surgeon_text = f"Surgeon  {surgeon}"
-    # Reserve room for 100% so the surgeon label stays put as the upload advances.
-    bar_width = len(direction) + len(" 100% [||||||||]")
-    used = get_cwidth(patient_text) + 2 + bar_width
-    before_bar = "  " if used <= columns else "\n "
-    before_surgeon = "    " if used + 4 + get_cwidth(surgeon_text) <= columns else "\n "
+    mode_text = f"Mode  {mode}"
+    if percent is not None:
+        direction = "DOWNLOADING" if downloading else "UPLOADING"
+        filled = percent * 8 // 100
+        bar = f"{direction} {percent}% [{'|' * filled:<8}]"
+        # Reserve the full width so the column stays put as the percentage grows.
+        bar = bar.ljust(len(direction) + len(" 100% [||||||||]"))
+        gap = "  " if fragment_list_width(patient_row) + 2 + len(bar) <= columns else "\n "
+        patient_row.extend([("", gap), ("ansibrightgreen", bar)])
+
+    top, bottom = fragment_list_width(patient_row), fragment_list_width(gpu_row)
+    column = max(top, bottom) + 4
+    if column + max(get_cwidth(surgeon_text), get_cwidth(mode_text)) > columns:
+        return [*patient_row, ("", "\n"), *gpu_row, ("", f"\n {surgeon_text}\n {mode_text}")]
     return [
-        ("", patient_text + before_bar),
-        ("ansibrightgreen", bar.ljust(bar_width)),
-        ("", before_surgeon + surgeon_text),
+        *patient_row, ("", " " * (column - top) + surgeon_text + "\n"),
+        *gpu_row, ("", " " * (column - bottom) + mode_text),
     ]
 
 

@@ -26,7 +26,7 @@ from .storage import (
     set_key,
     write_file,
 )
-from .terminal import BLURB, GPU_DOTS, IDLE_SHUTDOWN, MENU, InputCancelled, Terminal, patient_line
+from .terminal import BLURB, IDLE_SHUTDOWN, MENU, InputCancelled, Terminal, status_rows
 
 KEEP_GPU = "Pause and exit · keep GPU running"
 
@@ -118,15 +118,13 @@ class Workbench:
             agents.append(("", f"  ·  Lead + {limit} max"))
         return [
             ("", f" {state.get('name', 'OpenSurgery')}   ·   {status}\n"),
-            *patient_line(
-                state.get("patient", "—"), model,
+            *status_rows(
+                state.get("patient", "—"), model, gpu, mode,
                 download.percent() if download is not None else self.upload_percent,
                 downloading=download is not None,
             ),
             *agents,
-            ("", "\n GPU  "),
-            GPU_DOTS.get(gpu, ("", "")),
-            ("", f"{gpu}    Mode  {mode}{meter}"),
+            ("", meter),
         ]
 
     def update_agents(self, counts):
