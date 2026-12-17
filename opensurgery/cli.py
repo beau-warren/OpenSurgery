@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, gemini, hub, investigation, regions, research, standby, study, surgeon, team, updates, validation, weights, workflow
+from . import cleanup, cloud, gemini, hub, investigation, layers, regions, research, standby, study, surgeon, team, updates, validation, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -86,6 +86,8 @@ class Workbench:
     def status(self):
         session = self.session
         state = read(session / "session.json", {}) if session else {}
+        if display := layers.tracker(self.ui):
+            display.saved(state.get("steps", []))
         selected = state.get("surgeon") or self.prefs.get("surgeon") or {}
         gpu = state.get("gpu", "Off")
         status = state.get("status", "Ready")
@@ -833,6 +835,8 @@ class Workbench:
             reviewer_limit=self.prefs.get("reviewer_limit", team.DEFAULT_REVIEWERS),
             research_passes=self.prefs.get("research_passes", 50),
         )
+        if display := layers.tracker(self.ui):
+            display.reset()
         self.ui.say(f"Session {name} saved locally. Use /run surgery to continue if preparation stops.")
         self.run_surgery()
 
@@ -888,10 +892,13 @@ class Workbench:
             finally:
                 if self.session == session and not (session / "session.json").exists():
                     self.session = None
+                    if display := layers.tracker(self.ui):
+                        display.reset()
             self.ui.say(f"Deleted {name} locally. Model caches removed · {cache_note}")
 
     def select_session(self):
         self.session = self.pick_session()
+        layers.bind(self.ui, self.session, self.state())
         self.history()
 
     def history(self):
@@ -1191,6 +1198,7 @@ class Workbench:
         files = hub.current_files(state)
         catalog = weights.inspect(files)
         save(self.session / "inventory.json", catalog)
+        layers.bind(self.ui, self.session, state, catalog, rounds)
         held_out = [
             case["prompt"] for case in read(self.session / "evaluation.json", {}).get("cases", [])
         ]
@@ -1255,6 +1263,8 @@ class Workbench:
             )
             if not current or self.ui.paused.is_set():
                 return
+            if display := layers.tracker(self.ui):
+                display.round = len(rounds)
             if investigation.remaining(current):
                 saved = investigation.saved_measurements(rounds, current) if automatic else {}
                 minutes = investigation.estimated_minutes(current, saved)
@@ -1356,7 +1366,9 @@ class Workbench:
             )
             check = current.get("validation")
             if check is None:
-                with investigation.timed(current, "lead_seconds"):
+                with investigation.timed(current, "lead_seconds"), layers.focus(
+                    self.ui, layers.review_targets(current)
+                ):
                     proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
                 for line in regions.summary(current):
                     self.ui.say(line)
@@ -1391,7 +1403,8 @@ class Workbench:
                 if self.ui.paused.is_set():
                     return
                 if "grades" not in check:
-                    validation.assess(engine, state["goal"], check, self.ui)
+                    with layers.focus(self.ui, [("Lead review", e) for e in check["candidate"]["edits"]]):
+                        validation.assess(engine, state["goal"], check, self.ui)
                     check["reviewer"] = state["surgeon"]
                     save(path, rounds)
                 proposal = validation.decision(check)
@@ -1456,6 +1469,7 @@ class Workbench:
                         self.session, state, token, self.choose_planning_split,
                         on_download=self.update_download,
                     )
+                    layers.bind(self.ui, self.session, state)
                     state["status"] = "Needs evidence"
                     save(self.session / "session.json", state)
                 else:

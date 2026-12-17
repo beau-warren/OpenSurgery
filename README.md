@@ -37,6 +37,16 @@ Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to t
 
 The transcript shows the surgeon’s questions and explanations in white and the patient’s replies in red. Weight adjustments, measurements and general activity appear in black on light gray. Pause warnings stay bold red.
 
+### Follow layer activity
+
+Once OpenSurgery identifies the model’s layers, the header shows one bar per layer. **White** means idle, **green** signals inspection or review, **yellow** marks a temporary weight test, and **cyan** marks a saved edit.
+
+`L7  N12, N85` means neurons 12 and 85 in layer 7. `H` identifies an attention head and `C` a matrix column. A whole-layer read shows just the layer and activity. An ordinary forward pass without a specific target leaves the bars alone.
+
+Press **F5** to see all layers, active researchers, tested components and saved changes. Scroll with the wheel, arrows or Page Up/Down. **F5** or **Esc** returns to the transcript. Saved history reappears when you resume.
+
+### Account and session settings
+
 | Setting | When to use it |
 | --- | --- |
 | `/surgeon` → `/subscriptions` | Sign in to a supported provider or enter your own surgeon API key. Choose a model with `/surgeon model`. |

@@ -3,12 +3,12 @@
 import errno
 import json
 import os
-import re
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from . import investigation as inv, lab, team, weights
+from . import investigation as inv, lab, layers, team, weights
+from .layers import layer
 
 PROJECTIONS = (
     ".self_attn.o_proj.weight",
@@ -18,11 +18,6 @@ PROJECTIONS = (
 )
 MAX_MINUTES = 5 * inv.MINUTES_PER_COMPARISON  # Screen, two masks, joint mask and optional weight trial.
 MAX_ATTEMPTS = 3
-
-
-def layer(name):
-    match = re.search(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.", name)
-    return int(match[1]) if match else None
 
 
 def projections(catalog):
@@ -356,17 +351,22 @@ def explore(engine, current, catalog, measure, saved, ui, notify, persist, adapt
             continue
         pair = current["proposal"]["pairs"][job["pair"] - 1]
         ui.say(f"Specialist {job['id']} · screening layers {job['layers']} · pair {job['pair']}")
-        with inv.timed(current, "worker_seconds"):
+        activity = [(f"Specialist {job['id']} scan", {"layer": n}) for n in job["layers"]]
+        with inv.timed(current, "worker_seconds"), layers.focus(ui, activity):
             result = measure([pair["prompt"], pair["control"]], dict(screen=True, region=job["scope"]))
         job["screen"] = result["shortlist"]
+        if display := layers.tracker(ui):
+            display.screen(job["screen"])
         if not job["screen"]:
             job["skipped"] = "No compatible projections"
         persist()
     tasks = [j for j in current["regions"] if "tests" not in j and "skipped" not in j]
+    def choose(job):
+        with layers.focus(ui, [(f"Specialist {job['id']}", c) for c in job["screen"]]):
+            return design(engine, current, job, catalog, files)
+
     with inv.timed(current, "specialist_seconds"):
-        dispatch(
-            engine, tasks, lambda j: design(engine, current, j, catalog, files), ui, notify, persist, adaptive
-        )
+        dispatch(engine, tasks, choose, ui, notify, persist, adaptive)
     if ui.paused.is_set() or not engine.reviewer_limit:
         return
     # Schedule all ready read-only work together. A weight trial is always isolated.
@@ -443,6 +443,10 @@ def review(engine, current, ui, notify, persist, adaptive=None):
         data = batches[panel["batch"]]
         if panel["refs"] != [item["ref"] for item in data]:
             raise team.ReviewError("Review references changed.")
+        with layers.focus(ui, [(panel["id"], item["trial"]["experiment"]) for item in data]):
+            return review_packet(panel, data)
+
+    def review_packet(panel, data):
         return ask_specialist(
             engine,
             panel,

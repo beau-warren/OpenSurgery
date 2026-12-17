@@ -16,6 +16,7 @@ import safetensors
 from . import weights
 
 MAX_MESSAGE = 2 << 20
+MAX_READS = 128
 
 
 def command(catalog, files, results):
@@ -119,6 +120,7 @@ def command(catalog, files, results):
 class Notebook:
     def __init__(self, catalog, files, results, practice):
         args, inventory = command(catalog, files, results)
+        self.names = sorted(inventory)
         self.proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
@@ -144,11 +146,15 @@ class Notebook:
         self.proc.wait(timeout=5)
         self.proc.stdout.close()
 
-    def exchange(self, request, timeout=30):
+    def exchange(self, request, timeout=30, *, on_read=None):
+        if on_read:
+            request = dict(request, report_reads=MAX_READS)
+        seen = set()
         data = memoryview(json.dumps(request, allow_nan=False).encode() + b"\n")
         if len(data) > MAX_MESSAGE:
             raise ValueError("Reduce notebook input size")
         reply = bytearray()
+        received = 0
         end = time.monotonic() + timeout
         while True:
             left = end - time.monotonic()
@@ -162,10 +168,24 @@ class Notebook:
                 data = data[n:]
             if ready:
                 part = os.read(self.proc.stdout.fileno(), 65536)
-                if not part or len(reply) + len(part) > MAX_MESSAGE:
+                received += len(part)
+                if not part or received > MAX_MESSAGE:
                     raise ValueError("Notebook stopped or exceeded its output limit")
                 reply.extend(part)
-                if b"\n" in part:
-                    if data or reply.count(b"\n") != 1 or not reply.endswith(b"\n"):
+                while b"\n" in reply:
+                    line, _, reply = reply.partition(b"\n")
+                    if data:
                         raise ValueError("Malformed notebook result")
-                    return json.loads(reply)
+                    frame = json.loads(line)
+                    if isinstance(frame, dict) and set(frame) == {"reading"}:
+                        index = frame["reading"]
+                        if (not on_read or len(line) > 64 or len(seen) >= MAX_READS
+                                or type(index) is not int or not 0 <= index < len(self.names)
+                                or index in seen):
+                            raise ValueError("Invalid notebook read index")
+                        seen.add(index)
+                        on_read(self.names[index])
+                        continue
+                    if reply:
+                        raise ValueError("Malformed notebook result")
+                    return frame

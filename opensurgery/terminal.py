@@ -11,6 +11,8 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import fragment_list_width
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.bindings.mouse import load_mouse_bindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer, Float, FloatContainer
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
@@ -24,7 +26,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
-from . import team
+from . import layers, team
 from ._version import __version__
 from .cloud import budget_usd
 from .menu import ChoiceMenu, menu_label
@@ -162,12 +164,64 @@ class Transcript(FormattedTextControl):
         return None
 
 
+class LayerPanel(FormattedTextControl):
+    """A read-only overlay, independent of the transcript and pending input."""
+
+    def __init__(self, terminal):
+        self.terminal = terminal
+        self.offset = 0
+        super().__init__(self.content)
+
+    def content(self):
+        ui = self.terminal
+        size = ui.app.output.get_size()
+        width = size.columns
+        body = ui.layers.details(width)
+        height = max(1, size.rows - 5)
+        if self.offset is None:
+            # Open at the first active row. Subsequent updates preserve manual scrolling.
+            first = next((i for i, (style, _) in enumerate(body)
+                          if style in (layers.GREEN, layers.YELLOW)), 0)
+            self.offset = max(0, first - height // 3)
+        self.offset = min(self.offset, max(0, len(body) - height))
+        heading = (" ID   State  Scan  Test Trials Saved Last   Tested components"
+                   if width >= 40 else " ID   State    Tested")
+        title = f" Layer activity  ·  {len(ui.layers.numbers)} layers"
+        top = [(layers.WHITE, title[:width])]
+        if width >= len(title) + 34:
+            top.extend([(layers.WHITE, "     Idle"), (layers.GREEN, "   Active"),
+                        (layers.YELLOW, "   Trial"), (layers.CYAN, "   Saved")])
+        lines = [
+            (layers.DIM, " N neuron   H head   C column"),
+            (layers.DIM, " Scan/Test count distinct components. Last shows the latest research round."),
+            ("class:layer-band", heading.ljust(width)),
+            *body[self.offset:self.offset+height],
+        ]
+        lines += [("", "")] * max(0, size.rows - 2 - len(lines))
+        lines.append(("class:layer-band", " F5 / Esc close    ↑↓ scroll    PgUp / PgDn    Home / End".ljust(width)))
+        return top + [(style, "\n" + text[:width]) for style, text in lines]
+
+    def move(self, count):
+        self.offset = max(0, (self.offset or 0) + count)
+        self.terminal.app.invalidate()
+
+    def mouse_handler(self, event):
+        if event.event_type == MouseEventType.SCROLL_UP:
+            self.move(-3)
+        elif event.event_type == MouseEventType.SCROLL_DOWN:
+            self.move(3)
+        return None
+
+
 class Terminal:
     def __init__(self):
         self.lines = []
         self.wrapped = []
         self.wrap_width = self.wrapped_count = 0
         self.scroll = 0
+        self.layer_view = False
+        self.layers = layers.LayerMap(lambda: self.app.invalidate())
+        self.layer_panel = LayerPanel(self)
         self.copy_mode = False
         self.live_budget = None
         self.live_reviewers = None
@@ -199,6 +253,7 @@ class Terminal:
         menu_open = Condition(lambda: bool(self.menu.options) and not self.scroll)
         editing_limit = Condition(lambda: self.limit_editor is not None)
         reading = Condition(lambda: bool(self.scroll))
+        viewing = Condition(lambda: self.layer_view)
 
         @keys.add("enter")
         def submit(event):
@@ -256,8 +311,9 @@ class Terminal:
             if self.waiting:
                 self.answers.put(None)
 
-        @keys.add("c-c")
+        @keys.add("c-c", eager=True)
         def interrupt(event):
+            self.layer_view = False
             if self.limit_editor is not None:
                 self.close_limit()
             self.clear_input()
@@ -314,6 +370,38 @@ class Terminal:
         def latest(event):
             self.latest()
 
+        @keys.add("f5", eager=True)
+        def toggle_layers(event):
+            if self.layer_view:
+                self.layer_view = False
+            elif self.layers.numbers and not (self.mask or self.confirming or self.limit_editor):
+                self.layer_panel.offset = None
+                self.layer_view = True
+
+        @keys.add("escape", filter=viewing, eager=True)
+        def close_layers(event):
+            self.layer_view = False
+
+        @keys.add(Keys.Any, filter=viewing, eager=True)
+        @keys.add("up", filter=viewing, eager=True)
+        @keys.add("down", filter=viewing, eager=True)
+        @keys.add("home", filter=viewing, eager=True)
+        @keys.add("end", filter=viewing, eager=True)
+        @keys.add("pageup", filter=viewing, eager=True)
+        @keys.add("pagedown", filter=viewing, eager=True)
+        @keys.add("enter", filter=viewing, eager=True)
+        @keys.add("tab", filter=viewing, eager=True)
+        def browse_layers(event):
+            page = max(1, self.app.output.get_size().rows - 6)
+            step = {Keys.Up: -1, Keys.Down: 1, Keys.Home: -10**9, Keys.End: 10**9,
+                    Keys.PageUp: -page, Keys.PageDown: page}
+            self.layer_panel.move(step.get(event.key_sequence[-1].key, 0))
+
+        # The overlay swallows edits to the underlying input. Keep mouse dispatch
+        # at the same priority so wheel events still reach the visible panel.
+        for binding in load_mouse_bindings().bindings:
+            keys.add(*binding.keys, filter=viewing, eager=True)(binding.handler)
+
         output = Window(Transcript(self), wrap_lines=False)
         self.output = output
         editor = Window(
@@ -335,18 +423,23 @@ class Terminal:
 
         layout = HSplit(
             [
-                Window(
+                ConditionalContainer(Window(
                     FormattedTextControl(shadowed_logo()),
                     dont_extend_height=True,
                     wrap_lines=False,
                     style="class:header",
-                ),
+                ), filter=Condition(lambda: not self.layers.numbers or get_app().output.get_size().rows >= 22)),
                 Window(
                     FormattedTextControl(lambda: self.status()),
                     dont_extend_height=True,
                     wrap_lines=False,
                     style="class:header",
                 ),
+                ConditionalContainer(Window(
+                    FormattedTextControl(self.layer_strip), dont_extend_height=True,
+                    wrap_lines=False, style="class:header",
+                ), filter=Condition(lambda: bool(self.layers.numbers)
+                    and get_app().output.get_size().rows >= 14 and get_app().output.get_size().columns >= 20)),
                 Window(height=1, char="━", style="class:edge"),
                 transcript,
                 Window(
@@ -357,6 +450,8 @@ class Terminal:
                 editor,
             ]
         )
+        overlay = ConditionalContainer(Window(self.layer_panel, style="class:header", wrap_lines=False), filter=viewing)
+        layout = FloatContainer(layout, [Float(content=overlay, top=0, bottom=0, left=0, right=0)])
         self.app = Application(
             layout=Layout(layout, focused_element=editor),
             key_bindings=keys,
@@ -370,6 +465,7 @@ class Terminal:
                     "surgeon": "bg:#292d30 #ffffff",
                     "patient": "bg:#292d30 #ff6262",
                     "header": "bg:#000000 #f6f2e6 bold",
+                    "layer-band": "bg:#28343d #f6f2e6 bold",
                     "title-shadow": "#af0000 nobold",
                     "edge": "bg:#181a1c #697074",
                     "hint": "bg:#ffffff #a31d24 bold",
@@ -540,6 +636,10 @@ class Terminal:
         else:
             self.say(f"Session GPU budget saved · ${amount:.2f} total per rental. Clock unchanged.")
 
+    def layer_strip(self):
+        size = self.app.output.get_size()
+        return self.layers.strip(size.columns, size.rows)
+
     def input_hint(self):
         if self.copy_mode:
             return " Copy mode · Drag to select · Ctrl+Shift+C to copy · F2 restores mouse controls"
@@ -562,6 +662,8 @@ class Terminal:
         shortcut = " · F3 budget" if self.live_budget and not self.mask else ""
         if self.live_reviewers and not self.mask:
             shortcut += " · F4 agent cap"
+        if self.layers.numbers and not self.mask and not self.confirming:
+            shortcut += " · F5 layers"
         if self.menu.options:
             return (
                 (self.question or "Commands")
@@ -656,6 +758,7 @@ class Terminal:
         while not self.answers.empty():
             self.answers.get_nowait()
         self.question = label + (f" [{default}]" if default and not choices else "")
+        self.layer_view = False
         self.input_prefix = prefix
         self.confirming = confirm
         self.mask = secret

@@ -2,7 +2,7 @@
 
 import secrets
 
-from . import cloud, investigation
+from . import cloud, investigation, layers
 
 
 def prepare(engine, goal, excluded, ui):
@@ -101,10 +101,12 @@ def compare(check, measure, persist, ui):
             original = measure.serial(prompts, None)
             if ui.paused.is_set():
                 return
-            unchanged = measure.serial(prompts, identity)
+            with layers.focus(ui, [("Identity check", identity)], testing=True):
+                unchanged = measure.serial(prompts, identity)
             if ui.paused.is_set():
                 return
-            trial = measure.serial(prompts, experiment)
+            with layers.focus(ui, [("Validation", experiment)], testing=True):
+                trial = measure.serial(prompts, experiment)
             if ui.paused.is_set():
                 return
             restored = measure.serial(prompts, None)
@@ -124,11 +126,12 @@ def compare(check, measure, persist, ui):
         ui.say(f"Validation pair {i + 1} of 2 · {phase}")
         # Fix the batch size for both sides to avoid padding or precision changes
         # confounding the validation if GPU headroom changes between passes.
-        result = measure(
-            [pair["prompt"], pair["control"]],
-            experiment if trial else None,
-            serial=True,
-        )
+        with layers.focus(ui, [("Validation", experiment)] if trial else [], testing=True):
+            result = measure(
+                [pair["prompt"], pair["control"]],
+                experiment if trial else None,
+                serial=True,
+            )
         check["results"].append(result)
         persist()
 

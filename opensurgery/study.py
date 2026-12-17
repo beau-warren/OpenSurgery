@@ -6,7 +6,7 @@ import math
 import statistics
 from pathlib import Path
 
-from . import lab, notebook, weights
+from . import lab, layers, notebook, weights
 from .storage import read, save, write_file
 from .terminal import InputCancelled, SURGEON
 
@@ -354,7 +354,9 @@ class Study:
                 self.fallback.append(entry)
             return entry
         try:
-            reply = self.kernel.exchange(dict(source=source, draft=self.log["draft"]))
+            request = dict(source=source, draft=self.log["draft"])
+            with layers.reads(self.ui) as report:
+                reply = self.kernel.exchange(request, on_read=report) if report else self.kernel.exchange(request)
         except (RecursionError, OverflowError, OSError, ValueError) as error:
             self.close()
             raise ValueError(
@@ -412,7 +414,14 @@ class Study:
             batch = dict(request, inputs=spec["inputs"][offset : offset + width])
             if tokens:
                 batch["seed"] += offset
-            result = remote.forward(batch)
+            activity = [("Exploratory pass", edit) for edit in batch["edits"]]
+            if batch.get("projection"):
+                activity.append(("Activation read", batch))
+            if batch.get("layer", 0) > 0:
+                # Hidden state zero is the embedding. Each block contributes the next state.
+                activity.append(("Hidden state", {"layer": batch["layer"] - 1}))
+            with layers.focus(self.ui, activity, testing=True):
+                result = remote.forward(batch)
             data = json.dumps(result, allow_nan=False).encode()
             partial["bytes"] += len(data)
             if partial["bytes"] > 48 << 20:

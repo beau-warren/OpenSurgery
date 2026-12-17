@@ -15,9 +15,14 @@ def serve():
 
     config = json.loads(sys.stdin.readline())
     inventory = config["inventory"]
+    positions = {name: i for i, name in enumerate(sorted(inventory))}
     edits = {}
 
     def load_original(name, start=0, stop=None):
+        if len(reads) < report_limit and name not in reads:
+            # Only the inventory index crosses the progress channel.
+            print(json.dumps({"reading": positions[name]}), file=sys.__stdout__, flush=True)
+            reads.add(name)
         return weights.read_tensor(inventory[name], start, stop)
 
     def load(name):
@@ -86,6 +91,8 @@ def serve():
     print('{"ready":true}', flush=True)
     for line in sys.stdin:
         req = json.loads(line)
+        report_limit = req.get("report_reads", 0)
+        reads = set()
         edits.clear()
         batch.clear()
         for e in req["draft"]:

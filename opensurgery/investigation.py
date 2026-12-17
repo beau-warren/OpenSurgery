@@ -7,7 +7,7 @@ from itertools import combinations
 from math import comb
 from pathlib import Path
 
-from . import cloud, lab, study, weights
+from . import cloud, lab, layers, study, weights
 from .storage import save
 from .terminal import ACTIVITY, PATIENT, SURGEON, InputCancelled, transcript_text
 
@@ -221,9 +221,11 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             name = query.get("tensor") if isinstance(query, dict) else None
             if not isinstance(name, str) or name not in catalog:
                 raise ValueError("Surgeon requested a nonexistent tensor")
-            values = weights.sample_slice(
-                Path(files[catalog[name]["file"]]), name, query.get("start"), query.get("count")
-            )
+            sample = dict(tensor=name, start=query.get("start"), count=query.get("count"))
+            with layers.focus(ui, [("Lead inspection", sample)]):
+                values = weights.sample_slice(
+                    Path(files[catalog[name]["file"]]), name, query.get("start"), query.get("count")
+                )
             samples.append({"query": query, "values": values})
         for sample in samples:
             name = sample["query"]["tensor"]
@@ -797,7 +799,9 @@ def batches(current, queue, measure, saved, ui, persist):
             ui.say(f"GPU · {size} paired comparisons ready · adapting to available memory")
         else:
             announce(*queue[0])
-        with timed(current, "worker_seconds"):
+        activity = [(f"Specialist {agent}" if agent else "Lead", experiment)
+                    for _, experiment, agent in queue[:size]]
+        with timed(current, "worker_seconds"), layers.focus(ui, activity, testing=True):
             if size > 1:
                 tasks = [request(*item) for item in queue[:size]]
                 if strict:
@@ -824,6 +828,8 @@ def capture(current, queue, measure, saved, ui, persist):
         if not test or test.get("screen"):
             baseline = observed
             results.append({"baseline": baseline, "tests": []})
+            if (display := layers.tracker(ui)) and "reused_from" not in baseline:
+                display.screen(baseline.get("shortlist", baseline.get("candidates", [])))
             ui.say(
                 f"Patient · {baseline['answers'][0]}\nControl · {baseline['answers'][1]}", style=PATIENT
             )
@@ -851,6 +857,8 @@ def capture(current, queue, measure, saved, ui, persist):
             if source:
                 observed["specialist"] = source
             row["tests"].append({"experiment": test, **observed})
+            if (display := layers.tracker(ui)) and "reused_from" not in observed:
+                display.record(test)
             if "changed_weights" in observed and "reused_from" not in observed:
                 ui.say(
                     f"Changed {observed['changed_weights']} weights in memory. Original values restored."
@@ -893,8 +901,10 @@ def collect(session, rounds, current, measure, ui):
                     continue
                 pair = plan["pairs"][i]
                 ui.say(f"Pair {i+1} · swapping {spec['projection']} component {spec['index']}")
-                with timed(current, "worker_seconds"):
+                with timed(current, "worker_seconds"), layers.focus(ui, [("Lead swap", spec)]):
                     patch = measure.patch([pair["prompt"], pair["control"]], spec)
+                if patch.get("restored") and (display := layers.tracker(ui)):
+                    display.record(spec)
                 results[i]["patch"] = patch
                 save(session / "investigations.json", rounds)
                 if "unavailable" in patch:
