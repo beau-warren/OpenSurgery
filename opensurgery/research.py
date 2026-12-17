@@ -5,14 +5,17 @@ import json
 from difflib import SequenceMatcher
 from html import escape
 
-from . import investigation, regions, validation, weights
-from .storage import write_file
+from . import investigation, regions, study, validation, weights
+from .storage import read, write_file
 from .surgeon import mode_label
 from .terminal import ACTIVITY, PATIENT, SURGEON, transcript_text
 
 
 def edit_operation(edit, index):
     if edit["op"] == "project_out":
+        if "direction" in edit:
+            return (f"{index}. {edit['tensor']} · {weights.location(edit)} · subtract "
+                    f"{edit['value']} × each column's projection along this direction")
         return (f"{index}. {edit['tensor']} · {weights.location(edit)} · subtract "
                 f"{edit['value']} × the component along the normalized mean of the basis columns")
     start, count = edit["start"], edit["count"]
@@ -176,7 +179,7 @@ body{overflow-wrap:anywhere}
 .arrow{font-size:24px;color:#a6362d}
 .track{border-radius:5px;background:#e5ebe8;height:14px;margin:.6em 0;overflow:hidden}
 .bar{height:100%;background:#087e72}
-small{color:#47605c}code{font-size:14px;color:#304e4c;white-space:pre-wrap}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#47605c}code{font-size:14px;color:#304e4c;white-space:pre-wrap}
 .sample{background:#f4f6f5;border-radius:8px;padding:14px}
 .sample div{flex:1;min-width:0}
 .notice{border-left:4px solid #ce493b;padding:10px 15px;background:#fff0eb}
@@ -228,6 +231,51 @@ def notebooks(record):
         yield f"Specialist {job['id']}", job.get("notebook", [])
     decision = record.get("assessment") or record.get("validation", {}).get("candidate", {})
     yield "Lead assessment", decision.get("observations", [])
+
+
+def study_sections(session, goal):
+    for path in study.journal_paths(session):
+        record = read(path)
+        if record["goal"] != goal:
+            continue
+        step = record["checkpoint"].get("step_count", 0)
+        yield (f"<h3>Exploratory notebook · after {step} saved edits</h3>"
+               f"<p>One surgeon ran {record['cells']} cells and completed {record['passes']} passes. "
+               "Practice results guide the search. They do not measure held-out performance.</p>")
+        for entry in record["entries"]:
+            if "summary" not in entry:
+                continue
+            info = entry["summary"]
+            number = entry["pass_number"]
+            scoring = info["type"] == "teacher_forced"
+            mode = "Token scoring" if scoring else "Generation"
+            yield (f"<h4>Pass {number} · {mode} · {info['n']} examples</h4>"
+                   f"<p>{escape(entry['purpose'])}</p>")
+            for side, label in (("original","Original"),("edited","Draft")):
+                if side not in info:
+                    continue
+                row = info[side]
+                if scoring:
+                    result = f"Mean per-text token log probability {row['mean_text_logprob']:.4f}"
+                else:
+                    result = f"{row['truncated']} reached the token limit"
+                    if "exact_accuracy" in row:
+                        result += f" · {row['exact_accuracy']:.1%} exact answers"
+                yield f"<p><b>{label}</b> · {result}</p>"
+            if "changed_replies" in info:
+                yield f"<p>{info['changed_replies']} replies changed.</p>"
+            if "paired_delta" in info:
+                se = info["paired_se"]
+                uncertainty = f"{se:.4f}" if se is not None else "unavailable for a single example"
+                yield (f"<p>{info['wins']} higher scores · {info['regressions']} lower scores · "
+                       f"mean paired change {info['paired_delta']:+.4f} · standard error {uncertainty}</p>")
+            yield (f"<small>Request SHA-256 · {escape(entry['request_id'])}</small>")
+        yield "<details><summary>Notebook cells and notes</summary>"
+        for entry in record["entries"]:
+            if "python" in entry or "error" in entry:
+                yield (f"<p>{escape(entry['purpose'])}</p><pre>{escape(entry.get('python',''))}</pre>"
+                       f"<pre>{escape(str(entry.get('error',entry.get('result',''))))}</pre>")
+        yield f"<p>{escape(record['notes'])}</p></details>"
 
 
 def write_visual(session, state, verdict, grades, rounds, replay, held_out):
@@ -375,8 +423,10 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         if edit["op"] == "project_out":
             parts.append(
                 "<p><code>w′ = w − α u (uᵀw)</code><br>For each selected column w, we subtracted "
-                "a fraction α of the component it shared with direction u. We computed u from "
-                "the mean of the original basis columns and scaled it to unit length.</p>"
+                "a fraction α of the component it shared with direction u. "
+                + ("The surgeon computed this direction in its notebook. "
+                   if "direction" in edit else "We averaged the original basis columns. ")
+                + "We normalized the direction to unit length.</p>"
             )
         count, changed = edit["count"], audit["changed"]
         parts.extend(
@@ -437,6 +487,7 @@ def write_visual(session, state, verdict, grades, rounds, replay, held_out):
         if verdict.get(key):
             parts.append(f"<small>{label}</small><p>{text(verdict[key])}</p>")
     parts.append("<h2>Reproducibility</h2>")
+    parts.extend(study_sections(session, state["goal"]))
     for number, record in enumerate(rounds, 1):
         if record.get("protocol") != 2:
             continue

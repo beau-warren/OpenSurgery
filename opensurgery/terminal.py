@@ -69,6 +69,7 @@ MENU = [
     "/delete session",
     "/budget",
     "/agent limit",
+    "/research passes",
     "/open research paper",
     "/updates",
     "/update engine",

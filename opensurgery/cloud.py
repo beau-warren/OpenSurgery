@@ -538,6 +538,34 @@ class Measurements:
         row = checked_comparison(raw, experiment)
         return dict(fingerprints(raw, row), decoding="greedy, batch 1")
 
+    def forward(self, spec):
+        result = self.request({"forward": spec})
+        if not isinstance(result, dict) or result.get("error"):
+            raise RuntimeError("Research worker failed. Check the GPU and resume from the last saved pass.")
+        if "unavailable" in result:
+            raise ValueError(str(result["unavailable"])[:300])
+        sides = ("original", "edited") if spec["model"] == "both" else (spec["model"],)
+        for side in sides:
+            rows = result.get(side)
+            if not isinstance(rows, list) or len(rows) != len(spec["inputs"]):
+                raise ValueError("Incomplete forward measurement")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError("Invalid forward measurement")
+                if spec["type"] == "generate":
+                    if (row.get("finish_reason") not in ("stop", "length")
+                            or not isinstance(row.get("answer"), str)
+                            or type(row.get("generated_tokens")) is not int
+                            or not re.fullmatch("[a-f0-9]{64}", str(row.get("token_sha256")))):
+                        raise ValueError("Incomplete generation data")
+                elif (not row.get("token_logprobs") or len(row["token_logprobs"]) + 1 != len(row.get("token_ids", []))
+                      or not isinstance(row.get("mean_logprob"), (int, float))):
+                    raise ValueError("Incomplete token scores")
+        if "edited" in sides and type(result.get("changed_weights")) is not int:
+            raise ValueError("Missing draft change count")
+        json.dumps(result, allow_nan=False)
+        return result
+
     def patch(self, prompts, spec):
         result = self.request({"prompts": prompts, "patch": spec})
         if isinstance(result, dict) and isinstance(result.get("unavailable"), str):
@@ -800,7 +828,12 @@ class Remote:
             def request(payload):
                 proc.stdin.write(json.dumps(payload, allow_nan=False) + "\n")
                 proc.stdin.flush()
-                if not select.select([proc.stdout], [], [], timeout)[0]:
+                wait = timeout
+                spec = payload.get("forward")
+                if spec and spec.get("type") == "generate":
+                    rows = len(spec["inputs"]) * (2 if spec["model"] == "both" else 1)
+                    wait = max(wait, 60 + rows * spec["max_tokens"] // 10)
+                if not select.select([proc.stdout], [], [], wait)[0]:
                     raise TimeoutError("Patient inference timed out")
                 line = proc.stdout.readline()
                 if not line:

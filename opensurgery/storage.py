@@ -94,7 +94,8 @@ def session_registry():
 
 
 @session_registry()
-def new_session(name, patient, output, surgeon, dataset, goal, *, gpu_budget_usd=None, reviewer_limit=None):
+def new_session(name, patient, output, surgeon, dataset, goal, *, gpu_budget_usd=None, reviewer_limit=None,
+                research_passes=50):
     if not name.strip() or not goal.strip():
         raise ValueError("A session name and surgery goal are required")
     session = HOME / "sessions" / uuid.uuid4().hex
@@ -109,6 +110,7 @@ def new_session(name, patient, output, surgeon, dataset, goal, *, gpu_budget_usd
             dataset=dataset,
             goal=goal,
             gpu_budget_usd=gpu_budget_usd,
+            research_passes=research_passes,
             **({"reviewer_limit": reviewer_limit} if reviewer_limit is not None else {}),
             status="New",
             mode="Surgery",

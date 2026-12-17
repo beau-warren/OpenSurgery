@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import gemini, regions, team
+from . import gemini, regions, study, team
 from .investigation import ask_with_inspection, checked_reply, measured_tensors
 from .storage import HOME, read, save
 from .weights import MAX_SLICE, overlaps, prepare
@@ -273,6 +273,7 @@ class Surgeon:
         return args
 
     def ask(self, instruction, data, *, specialist=False):
+        data = study.compact(data)
         # Keep the request and its engine configuration on the same snapshot.
         limit = self.reviewer_limit
         if specialist:

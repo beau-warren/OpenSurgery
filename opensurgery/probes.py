@@ -208,8 +208,9 @@ def trial_weight(model, edit, projection_hashes=None):
         target = parameter.detach()
         columns = edit["columns"]
         original = target[:, columns].clone()
-        result = weights.project(original.double().cpu().numpy(),
-                                 target[:, edit["basis"]].double().cpu().numpy(), edit["value"])
+        source = (weights.direction(edit) if "direction" in edit
+                  else target[:, edit["basis"]].double().cpu().numpy())
+        result = weights.project(original.double().cpu().numpy(), source, edit["value"])
         dtype = {torch.float64: "F64", torch.float32: "F32", torch.float16: "F16",
                  torch.bfloat16: "BF16"}.get(original.dtype)
         if not dtype:
@@ -379,12 +380,109 @@ def parallel_masks(tokenizer, model, tasks):
     return {"results": rows, "sizes": sizes}
 
 
+def read_sequence(tokenizer, model, text, request):
+    """Score supplied tokens without decoding. Copy only the requested final activations."""
+    batch = tokenizer(text, return_tensors="pt", truncation=False).to(model.device)
+    ids = batch.input_ids[0]
+    limit = min(getattr(model.config, "max_position_embeddings", None) or 2048, 2048)
+    if not 2 <= len(ids) <= limit:
+        raise ValueError(f"Each diagnostic text must tokenize to 2–{limit} tokens")
+    record = {}
+    module_name = request.get("projection")
+    layer = request.get("layer")
+
+    def capture(_, inputs):
+        values = inputs[0][0, -1].float()
+        if values.numel() > 65536:
+            raise ValueError("Requested activation is too wide")
+        record["activation"] = values.tolist()
+
+    with ExitStack() as hooks:
+        if module_name:
+            module = next((m for name, m, _ in projections(model) if name == module_name), None)
+            if module is None:
+                raise ValueError("Select a supported attention or MLP output projection")
+            hooks.callback(module.register_forward_pre_hook(capture).remove)
+        out = model(**batch, use_cache=False, output_hidden_states=layer is not None)
+    if layer is not None:
+        if not out.hidden_states or not 0 <= layer < len(out.hidden_states):
+            raise ValueError("Hidden state index out of range")
+        record["hidden"] = out.hidden_states[layer][0, -1].float().tolist()
+    # Work in blocks to avoid materializing the entire vocabulary in float32.
+    scores = []
+    for start in range(0, len(ids)-1, 64):
+        stop = min(len(ids)-1, start + 64)
+        block = out.logits[0, start:stop].float().log_softmax(-1)
+        scores.extend(block.gather(1, ids[start+1:stop+1, None]).flatten().tolist())
+    last = out.logits[0, -1].float().log_softmax(-1)
+    logp, tokens = last.topk(min(request["top_k"], last.numel()))
+    record.update(token_ids=ids.tolist(), token_logprobs=scores,
+                  mean_logprob=sum(scores)/len(scores), top_ids=tokens.tolist(),
+                  top_logprobs=logp.tolist())
+    if "head" in request:
+        del out
+        record["attention"] = attention_map(tokenizer, model, batch, module_name, request["head"])
+    return record
+
+
+@torch.inference_mode()
+def forward_batch(tokenizer, model, request):
+    """One bounded part of an exploratory pass. Every exit restores the patient."""
+    prompts = request["inputs"]
+    edits = request.get("edits", [])
+    paired = request["model"] == "both"
+    if not 1 <= len(prompts) <= 32 or len(edits) > 32:
+        raise ValueError("Invalid diagnostic batch")
+    if request["model"] not in ("both", "original", "edited") or (
+        request["model"] != "original" and not edits
+    ):
+        raise ValueError("Save a draft before requesting edited measurements")
+
+    def run():
+        if request["type"] == "teacher_forced":
+            return [read_sequence(tokenizer, model, t, request) for t in prompts]
+        if request["type"] != "generate":
+            raise ValueError("Unknown forward pass")
+        if request.get("sampling") == "paper":
+            return [patient.sample(tokenizer, model, t, request["max_tokens"], request["seed"] + i)
+                    for i,t in enumerate(prompts)]
+        if paired:
+            # Matched single-row shapes for a fair before/after comparison.
+            return [patient.generate(tokenizer, model, t, request["max_tokens"]) for t in prompts]
+        result = []
+        while len(result) < len(prompts):
+            result.extend(patient.interview_batch(tokenizer, model, prompts[len(result):], request["max_tokens"]))
+        return result
+
+    reply = {}
+    if request["model"] != "edited":
+        reply["original"] = run()
+    if request["model"] != "original":
+        with ExitStack() as stack:
+            changes = 0
+            for i, edit in enumerate(edits):
+                if any(weights.overlaps(edit, prev) for prev in edits[:i]):
+                    raise ValueError("Use disjoint draft edits")
+                changes += stack.enter_context(trial_weight(model, edit))
+            reply["edited"] = run()
+            reply["changed_weights"] = changes
+        if paired and not changes and reply["original"] != reply["edited"]:
+            raise RuntimeError("A zero-change pass failed to reproduce the baseline")
+    return reply
+
+
 if __name__ == "__main__":
     tok, net = patient.load("/patient", "cuda")
     for line in sys.stdin:
         task = json.loads(line)
         try:
-            if "patch" in task:
+            if "forward" in task:
+                try:
+                    response = forward_batch(tok, net, task["forward"])
+                    json.dumps(response, allow_nan=False)
+                except (ValueError, IndexError, TypeError) as error:
+                    response = {"unavailable": str(error)[:300]}
+            elif "patch" in task:
                 try:
                     response = patch_pair(tok, net, task["prompts"], task["patch"])
                 except ValueError as exc:

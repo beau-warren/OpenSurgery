@@ -180,12 +180,13 @@ def observed_prompts(training, baselines, investigations):
     return training_values
 
 
-def cases(path, training, *, baselines=(), investigations=()):
+def cases(path, training, *, baselines=(), investigations=(), practice=()):
     raw = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     if not raw or len(raw) > 100:
         raise ValueError("Use a held-out JSONL suite with 1 to 100 cases")
     seen = set()
     training_values = observed_prompts(training, baselines, investigations)
+    training_values.update(normalize(text) for text in practice)
     for case in raw:
         if not isinstance(case, dict) or not all(
             isinstance(case.get(k), str) and case[k].strip() for k in ("prompt", "rubric", "category")

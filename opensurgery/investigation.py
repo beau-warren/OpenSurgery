@@ -7,7 +7,7 @@ from itertools import combinations
 from math import comb
 from pathlib import Path
 
-from . import cloud, lab, weights
+from . import cloud, lab, study, weights
 from .storage import save
 from .terminal import ACTIVITY, PATIENT, SURGEON, InputCancelled, transcript_text
 
@@ -154,18 +154,40 @@ def checked_reply(engine, instruction, data, check, *, ui, stage):
 
 def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, final_field, check, ui):
     """Answer numerical queries locally. Only inventory names can select files."""
+    session = getattr(engine, "study", None)
+    if not isinstance(session, study.Study):
+        session = None
     instruction += (
         ' Before deciding, you may request {"search":"literal substring"} or '
         '{"inspect":[{"tensor":"name","start":0,"count":12}]}. Search across all layers. '
-        "Batch up to 16 slices of 128 values each. Use at most 4 search/inspect requests and 8 cells. "
+        "Batch up to 16 slices of 128 values each. Use at most 4 search/inspect requests. "
         "Offsets count flattened row-major elements from zero."
     )
-    instruction += weights.PROJECTION_HELP + lab.HELP
+    instruction += weights.PROJECTION_HELP + (study.HELP if session else lab.HELP + " Use at most 8 cells.")
     data["observations"] = []
     cells = 0
+    actions = 0
+    requested = object()
 
     def check_turn(response):
         nonlocal cells
+        if session and isinstance(response, dict):
+            if any(key in response for key in study.TOOLS):
+                if final_field in response or actions >= 400:
+                    raise ValueError("Return the final proposal separately without a notebook action.")
+                return requested, response
+            if response.get("use_draft") is True:
+                if final_field != "edits" or response.get("edits") or not session.log["draft"]:
+                    raise ValueError("Submit a saved draft only in the final assessment with edits [].")
+                response = dict(response, edits=list(session.log["draft"]))
+            if final_field in response:
+                if final_field == "edits":
+                    response["edits"] = study.prepare(response["edits"], catalog)
+                    for edit in response["edits"]:
+                        selected[edit["tensor"]] = catalog[edit["tensor"]]
+                elif isinstance(response.get("trials"), list):
+                    for trial in response["trials"]:
+                        study.prepare([trial], catalog)
         if (
             not isinstance(response, dict)
             or final_field in response
@@ -180,7 +202,7 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             if ui is not None:
                 ui.say("Numerical notebook · " + entry.get("error", entry["purpose"]))
             return None
-        if turn - cells >= 4 or "python" in response:
+        if turn - cells - actions >= 4 or "python" in response:
             raise ValueError("Use the observations already supplied and return the final proposal now.")
         if isinstance(response.get("search"), str):
             query = response["search"]
@@ -208,13 +230,29 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             selected[name] = catalog[name]
         data["observations"].extend(samples)
 
-    for turn in range(13):
+    for turn in range(405 if session else 13):
+        prompt = instruction
+        if session:
+            data["study"] = session.context()
+            if session.fallback is not None:
+                prompt += " NumPy unavailable. For Python only use this restricted calculator instead." + lab.HELP
         result = checked_reply(
-            engine, instruction, data, check_turn, ui=ui,
+            engine, prompt, data, check_turn, ui=ui,
             stage="assessment" if final_field == "edits" else "experiment design",
         )
+        if isinstance(result, tuple) and result[0] is requested:
+            # Keep GPU and provider errors outside the response correction loop.
+            try:
+                session.handle(result[1])
+            except InputCancelled:
+                raise
+            except ValueError as error:
+                data["observations"].append(dict(error=str(error)[:500]))
+            actions += 1
+            continue
         if result is not None:
             return result
+    raise ValueError("Research turn allowance used. Resume with the saved notebook.")
 
 
 def design(engine, context, catalog, held_out, files, *, ui=None):
@@ -430,7 +468,8 @@ def experiments(plan, baseline, results=()):
 def trial_key(edit):
     key = tuple(edit[k] for k in ("tensor", "start", "count", "op", "value"))
     if edit["op"] == "project_out":
-        return key + (tuple(sorted(edit["columns"])), tuple(sorted(edit["basis"])))
+        return key + (tuple(sorted(edit["columns"])), tuple(sorted(edit.get("basis", []))),
+                      weights.direction_id(edit) if "direction" in edit else "")
     return key
 
 

@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, gemini, hub, investigation, regions, research, standby, surgeon, team, updates, validation, weights, workflow
+from . import cleanup, cloud, gemini, hub, investigation, regions, research, standby, study, surgeon, team, updates, validation, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -611,7 +611,7 @@ class Workbench:
                 choice = self.pick(
                     "Single surgeon · reasoning effort",
                     list(options),
-                    default if default in options else "Model default",
+                    default if default in options else ("Max" if "Max" in options else "Model default"),
                 )
                 if options[choice]:
                     selected["reasoning_effort"] = options[choice]
@@ -684,6 +684,18 @@ class Workbench:
         if scope == "Saved session":
             return self.pick_session()
         return self.session if scope == "This session" else None
+
+    def research_passes(self):
+        target = self.settings_target("single-surgeon research passes")
+        with lock(target) if target else nullcontext():
+            path = target / "session.json" if target else HOME / "preferences.json"
+            state = read(path) if target else self.prefs
+            choices = [f"{n} passes" for n in study.PASS_LIMITS]
+            choice = self.pick("Exploratory passes per goal and checkpoint", choices,
+                               f"{state.get('research_passes', 50)} passes")
+            state["research_passes"] = study.PASS_LIMITS[choices.index(choice)]
+            save(path, state)
+            self.ui.say(f"Single surgeon · {choice} total. Used passes still count. GPU budget unchanged.")
 
     def surgeon_mode(self):
         target = self.settings_target("surgeon mode")
@@ -819,6 +831,7 @@ class Workbench:
         self.session = new_session(
             name, patient, output, selected, dataset, goal, gpu_budget_usd=budget,
             reviewer_limit=self.prefs.get("reviewer_limit", team.DEFAULT_REVIEWERS),
+            research_passes=self.prefs.get("research_passes", 50),
         )
         self.ui.say(f"Session {name} saved locally. Use /run surgery to continue if preparation stops.")
         self.run_surgery()
@@ -1182,6 +1195,26 @@ class Workbench:
             case["prompt"] for case in read(self.session / "evaluation.json", {}).get("cases", [])
         ]
         measure = None
+        notebook = None
+        if automatic and not surgeon.uses_team(state["surgeon"]) and isinstance(engine, surgeon.Surgeon):
+            def get_worker(minutes):
+                nonlocal measure
+                remote = self.staged_worker(state, "investigation", minutes)
+                if remote is None:
+                    raise InputCancelled("Exploratory pass paused. No new measurement requested.")
+                if measure is None:
+                    measure = resources.enter_context(remote.investigation())
+                return measure
+
+            notebook = study.Study(self.session, state, workflow.checkpoint_identity(state),
+                                   catalog, files, held_out, self.ui, get_worker)
+            notebook.reserve(pair[k] for record in rounds for pair in record.get("validation", {}).get("pairs", [])
+                             for k in ("prompt", "control"))
+            engine.study = notebook
+            resources.callback(delattr, engine, "study")
+            resources.callback(notebook.close)
+            self.ui.say(f"Single surgeon · {notebook.log['passes']}/{notebook.limit} exploratory passes · "
+                        f"{notebook.log['cells']}/{study.MAX_CELLS} notebook cells used")
         while not self.ui.paused.is_set():
             if self.worker and state["mode"] != "Surgeon review":
                 state["mode"] = "Surgeon review"
@@ -1335,7 +1368,10 @@ class Workbench:
                     excluded = workflow.observed_prompts(
                         state.get("training"), read(self.session / "baselines.json", []), rounds
                     )
+                    excluded.update(study.used_prompts(self.session))
                     check.update(validation.prepare(engine, state["goal"], excluded.union(held_out), self.ui))
+                    if notebook:
+                        notebook.reserve(pair[k] for pair in check["pairs"] for k in ("prompt", "control"))
                     save(path, rounds)
                 pending = validation.remaining(check)
                 if pending:
@@ -1792,6 +1828,7 @@ class Workbench:
             state.get("training"),
             baselines=read(self.session / "baselines.json", []),
             investigations=read(self.session / "investigations.json", []),
+            practice=study.used_prompts(self.session),
         )
         original = {name: Path(path) for name, path in state["files"].items()}
         size = sum(path.stat().st_size for path in original.values())
@@ -1896,7 +1933,7 @@ class Workbench:
         elif cmd == "/settings":
             cmd = menu_label(
                 self.pick(
-                    "Settings", ["/tool APIs", "/subscriptions", "/GPU budget", "/agent limit", "/desktop shortcut"]
+                    "Settings", ["/tool APIs", "/subscriptions", "/GPU budget", "/agent limit", "/research passes", "/desktop shortcut"]
                 )
             )
         if cmd == "/start new surgery":
@@ -1925,6 +1962,8 @@ class Workbench:
             self.budget_settings()
         elif cmd in {"/agent limit", "/settings/agent limit", "/settings agent limit"}:
             self.agent_settings()
+        elif cmd in {"/research passes", "/settings/research passes"}:
+            self.research_passes()
         elif cmd in {"/surgeon mode", "/surgeon/surgeon mode", "/surgeon/mode"}:
             self.surgeon_mode()
         elif cmd in {"/surgeon model", "/surgeon/surgeon model"}:

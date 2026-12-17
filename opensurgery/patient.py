@@ -22,13 +22,13 @@ def load(path, device):
     return tokenizer, model
 
 
-def prepare_input(tokenizer, model, prompt, tokens, history=()):
+def prepare_input(tokenizer, model, prompt, tokens, history=(), *, thinking=False):
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000:
         raise ValueError("Patient prompt must contain 1 to 12000 characters")
     messages = [*history, {"role": "user", "content": prompt}]
     if tokenizer.chat_template:
         prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            messages, tokenize=False, add_generation_prompt=True, enable_thinking=thinking
         )
     elif history:
         prompt = "\n".join(m["role"] + ": " + m["content"] for m in messages) + "\nassistant:"
@@ -78,6 +78,29 @@ def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=()):
             pad_token_id=tokenizer.eos_token_id
         )
     return decode(tokenizer, model, ids[0, prompt_length:], tokens, norms)
+
+
+@torch.inference_mode()
+def sample(tokenizer, model, prompt, tokens, seed):
+    """Seed each practice example separately for paired exploratory sampling."""
+    batch, tokens = prepare_input(tokenizer, model, prompt, tokens, thinking=True)
+    start = batch.input_ids.shape[1]
+
+    def presence(input_ids, scores):
+        # Each previously generated token is penalized once, independently of frequency.
+        if input_ids.shape[1] > start:
+            scores[:, input_ids[0, start:]] -= 1.5
+        return scores
+
+    devices = [model.device] if model.device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        ids = model.generate(
+            **batch, do_sample=True, num_beams=1, use_cache=True, temperature=0.6,
+            top_p=0.95, top_k=20, repetition_penalty=1.0, logits_processor=[presence],
+            max_new_tokens=tokens, pad_token_id=tokenizer.eos_token_id,
+        )
+    return decode(tokenizer, model, ids[0, start:], tokens, [])
 
 
 def capacity(model, length, requested):

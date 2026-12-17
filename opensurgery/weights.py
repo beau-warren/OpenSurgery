@@ -101,7 +101,13 @@ def validate(edit, catalog):
         shape = catalog[edit["tensor"]]["shape"]
         if len(shape) != 2 or not 0 <= value <= 1:
             raise ValueError("Projection requires a 2D tensor and a gain between 0 and 1")
-        for key in ("columns", "basis"):
+        if "direction" in edit:
+            vector = edit["direction"]
+            if ("basis" in edit or not isinstance(vector, list) or not 0 < len(vector) == shape[0] <= 16384
+                    or any(type(x) not in (float, int) or not -1e30 <= x <= 1e30 for x in vector)
+                    or max(map(abs, vector)) < 1e-30):
+                raise ValueError("Use a single finite nonzero direction matching the matrix rows")
+        for key in (("columns",) if "direction" in edit else ("columns", "basis")):
             indices = edit.get(key)
             if (not isinstance(indices, list) or not 1 <= len(indices) <= 128
                     or any(type(i) is not int or not 0 <= i < shape[1] for i in indices)
@@ -127,15 +133,25 @@ def prepare(edit, catalog):
         if len(shape) != 2:
             raise ValueError("Choose a 2D matrix")
         edit = dict(edit, start=0, count=shape[0] * len(edit["columns"]))
-        keys.extend(["columns", "basis"])
+        keys.extend(["columns", "direction" if "direction" in edit else "basis"])
     validate(edit, catalog)
     return {k: edit[k] for k in keys}
 
 
 def location(edit):
     if edit["op"] == "project_out":
+        if "direction" in edit:
+            return f"columns {edit['columns']} · notebook direction {direction_id(edit)[:16]}"
         return f"columns {edit['columns']} · basis {edit['basis']}"
     return f"[{edit['start']}:{edit['start'] + edit['count']}]"
+
+
+def direction_id(edit):
+    return hashlib.sha256(np.asarray(edit["direction"], dtype="<f8").tobytes()).hexdigest()
+
+
+def direction(edit):
+    return np.asarray(edit["direction"], dtype=np.float64)[:, None]
 
 
 def project(selected, basis, gain):
@@ -167,7 +183,8 @@ def projected(path, edit, mode):
     matrix = np.memmap(path, mode=mode, dtype=DTYPES[entry["dtype"]],
                        offset=offset + entry["data_offsets"][0], shape=tuple(entry["shape"]))
     selected = matrix[:, edit["columns"]]
-    result = project(selected, matrix[:, edit["basis"]], edit["value"]).astype(matrix.dtype)
+    source = direction(edit) if "direction" in edit else matrix[:, edit["basis"]]
+    result = project(selected, source, edit["value"]).astype(matrix.dtype)
     if not np.isfinite(result.astype(float)).all():
         raise ValueError("Projection overflows the checkpoint dtype")
     if "expected_projection" in edit and projection_hash(selected, result) != edit["expected_projection"]:
