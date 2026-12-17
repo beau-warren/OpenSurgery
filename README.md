@@ -103,6 +103,17 @@ To change an existing session before resuming it, finish any active rental, then
 5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. Use `/investigate` for individual experiment review.
 6. After the approved edits, the workbench repeats the supporting round's prompts on the new checkpoint. At **Terminate instance?**, choose **Yes** to release the GPU or **No** to keep working on the same rental. The workbench saves the paper and technical audit locally. At the publication prompt, type `OPEN` to view the paper, press Enter to keep the model local, or type `UPLOAD` to publish to the displayed private Hugging Face repository. You can also use `/publish checkpoint` later.
 
+### Chat with the original and edited models
+
+After at least one checkpoint edit has been saved, run `/compare patients`, or choose `/chat with patient` → **Compare original and edited**. You can try the edit before publishing to Hugging Face. The left column shows the session's pinned original. The right column shows the latest saved checkpoint. Temporary research drafts are excluded.
+
+* **On a running GPU**, choose **No** at **Terminate instance?**, then **Compare original and edited**. For a paused rental, reconnect first. The harness checks that the GPU has room for both models.
+* **On a new rental**, review the quote for both models and confirm the launch. The Pi transfers the session's checkpoint files and displays text. Both models stay in memory on one Lambda GPU for the chat. The GPU runs two concurrent generations using separate CUDA streams. The models share GPU capacity, so they may finish at different times.
+* **Enter one prompt** to stream both answers. Narrow terminals stack the two labeled replies. Each model sees the same user messages and its own previous answers, up to six completed turns subject to the model's context window. An incomplete pair is marked and excluded from both histories.
+* **Type `/reset`** before a new test to clear both histories. Press Enter on a blank line to end chat. Use the rental menu to decide whether to shut down the GPU. Billing continues while it is running.
+
+Comparison chat leaves weights and evaluation scores unchanged. For a fair first-turn comparison, reset before each prompt. Use `/evaluate patient` for a separate scored evaluation.
+
 ## Run an automatic research study
 
 Both **Single surgeon** and **Lead + sub-agent team** use the same research notebook, exploratory passes, reversible drafts and verification checks. One surgeon controls the notebook and submits the proposal. With a positive agent cap, a team can also contribute regional experiments and independent reviews. The notebook and pass allowance belong to the study. Adding agents gives them no additional exploratory passes.

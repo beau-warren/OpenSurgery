@@ -4,6 +4,8 @@ import gc
 import hashlib
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 import torch
@@ -64,7 +66,7 @@ def decode(tokenizer, model, generated, tokens, norms):
     }
 
 
-def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=()):
+def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=(), *, streamer=None):
     batch, tokens = prepare_input(tokenizer, model, prompt, tokens, history)
     prompt_length = batch.input_ids.shape[1]
     with torch.inference_mode():
@@ -75,7 +77,8 @@ def generate(tokenizer, model, prompt, tokens=2048, trace=False, history=()):
             del out
         ids = model.generate(
             **batch, do_sample=False, num_beams=1, use_cache=True, max_new_tokens=tokens,
-            pad_token_id=tokenizer.eos_token_id
+            pad_token_id=tokenizer.eos_token_id,
+            **({"streamer": streamer} if streamer is not None else {}),
         )
     return decode(tokenizer, model, ids[0, prompt_length:], tokens, norms)
 
@@ -178,7 +181,54 @@ def interview_batch(tokenizer, model, prompts, tokens=2048, *, scope=nullcontext
         return [generate(tokenizer, model, prompts[0], tokens)]
 
 
-if __name__ == "__main__":
+def compare_chat(requests, emit, device="cuda"):
+    """Keep both models resident. Each owns a tokenizer, thread and generation stream."""
+    from transformers import TextStreamer
+
+    class Column(TextStreamer):
+        def __init__(self, tokenizer, side):
+            super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
+            self.side = side
+
+        def on_finalized_text(self, text, stream_end=False):
+            if text:
+                with output_lock:
+                    emit({"side": self.side, "delta": text})
+
+    output_lock = threading.Lock()
+    models = {"original": load("/original", device), "edited": load("/patient", device)}
+    streams = {}
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize()
+        streams = {side: torch.cuda.Stream() for side in models}
+
+    def respond(side, request):
+        tokenizer, model = models[side]
+        with torch.cuda.stream(streams[side]) if streams else nullcontext():
+            return generate(
+                tokenizer, model, request["prompt"], history=request["histories"][side],
+                streamer=Column(tokenizer, side),
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        emit({"ready": True})
+        for line in requests:
+            request = json.loads(line)
+            jobs = {side: pool.submit(respond, side, request) for side in models}
+            emit({"results": {side: job.result() for side, job in jobs.items()}})
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--compare"]:
+    def emit(event):
+        print(json.dumps(event), flush=True)
+
+    try:
+        compare_chat(sys.stdin, emit)
+    except torch.cuda.OutOfMemoryError:
+        emit({"error": "out_of_memory"})
+    except Exception:
+        emit({"error": "comparison_failed"})
+elif __name__ == "__main__":
     tok, net = load("/patient", "cuda")
     for line in sys.stdin:
         request = json.loads(line)

@@ -5,7 +5,9 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
 import re
+import select
 import shlex
 import subprocess
 import threading
@@ -131,6 +133,11 @@ class Lambda:
             route = "instances?" + urllib.parse.urlencode({"page_token": token})
 
 
+def comparison_requirements(size):
+    """Reserve room for two resident models, two generation caches and the CUDA runtime."""
+    return max(4, math.ceil(2 * size / GIB * 1.35 + 2)), math.ceil(35 + 2 * size / GIB)
+
+
 def quotes(offers, files, mode, *, edits=(), minutes=15, transfer_mib_s=15):
     if not (0 < minutes <= 1440 and 0 < transfer_mib_s <= 10000):
         raise ValueError("Runtime and transfer speed must be positive and finite")
@@ -140,6 +147,9 @@ def quotes(offers, files, mode, *, edits=(), minutes=15, transfer_mib_s=15):
     required = max(4, math.ceil(size / GIB * 1.35 + 2)) if inference else 4
     changed = sum(files[shard].stat().st_size for shard in edits)
     staged_bytes = size if mode in ("baseline", "investigation", "surgery with replay") else 2 * size
+    storage = 35 + staged_bytes / GIB
+    if mode == "comparison":
+        required, storage = comparison_requirements(size)
     transferred = staged_bytes + (changed if mode in ("surgery", "surgery with replay") else 0)
     total_minutes = 8 + minutes + transferred / (transfer_mib_s * 1024**2 * 60)
     rows = []
@@ -155,7 +165,7 @@ def quotes(offers, files, mode, *, edits=(), minutes=15, transfer_mib_s=15):
             if match
             else next((known[k] for k in name.lower().split("_") if k in known), 0)
         )
-        if gpu < required or t["specs"]["storage_gib"] < 35 + staged_bytes / GIB:
+        if gpu < required or t["specs"]["storage_gib"] < storage:
             continue
         rate = t["price_cents_per_hour"] / 100
         if not math.isfinite(rate) or rate <= 0:
@@ -629,6 +639,82 @@ class Measurements:
         return [self.serial(*t) for t in tasks[:len(clean)]], [1] * (2 * len(clean))
 
 
+def comparison_events(pipe):
+    """Stream newline-delimited messages, including several arriving in one SSH read."""
+    pending = bytearray()
+    while True:
+        if not select.select([pipe], [], [], 600)[0]:
+            raise TimeoutError("Comparison worker timed out")
+        chunk = os.read(pipe.fileno(), 65536)
+        if not chunk:
+            raise RuntimeError("Comparison worker stopped before completing both answers")
+        pending.extend(chunk)
+        if len(pending) > 4 * 1024**2:
+            raise ValueError("Comparison response exceeded the message limit")
+        while (end := pending.find(b"\n")) >= 0:
+            event = json.loads(pending[:end])
+            del pending[:end+1]
+            if not isinstance(event, dict):
+                raise ValueError("Invalid comparison worker message")
+            if event.get("error") == "out_of_memory":
+                raise ValueError("Both patients could not fit in GPU memory. Choose a larger GPU.")
+            if event.get("error"):
+                raise ValueError("GPU comparison failed. Check both checkpoints and GPU capacity.")
+            yield event
+
+
+class ComparisonChat:
+    """One shared user prompt and two independent, in-memory conversation histories."""
+    def __init__(self, send, events):
+        self.send = send
+        self.events = events
+        self.reset()
+
+    def reset(self):
+        self.histories = {"original": [], "edited": []}
+
+    def ask(self, prompt, update):
+        self.send({"prompt": prompt, "histories": self.histories})
+        partial = {"original": "", "edited": ""}
+        last = 0
+        for event in self.events:
+            if "results" in event:
+                results = event["results"]
+                break
+            side = event.get("side")
+            if not isinstance(side, str) or side not in partial or not isinstance(event.get("delta"), str):
+                raise ValueError("Unexpected comparison response")
+            partial[side] += event["delta"]
+            now = time.monotonic()
+            if now - last >= 0.10:
+                update(*(final_answer(text) for text in partial.values()))
+                last = now
+        else:
+            raise RuntimeError("Comparison worker disconnected")
+        if not isinstance(results, dict) or results.keys() != self.histories.keys():
+            raise ValueError("Missing one side of the comparison")
+        answers = {}
+        complete = True
+        for side in self.histories:
+            result = results[side]
+            if not isinstance(result, dict) or result.get("finish_reason") not in ("stop", "length"):
+                raise ValueError("Incomplete comparison response")
+            answer = final_answer(result.get("answer"))
+            if result["finish_reason"] == "length":
+                complete = False
+                answer = (answer + "\n[Output limit reached]").strip()
+            elif not answer:
+                complete = False
+                answer = "[No final answer]"
+            answers[side] = answer
+        if complete:
+            for side, history in self.histories.items():
+                history.extend([{"role": "user", "content": prompt},
+                                {"role": "assistant", "content": answers[side]}])
+                del history[:-12]
+        return answers["original"], answers["edited"], complete
+
+
 class Remote:
     def __init__(self, record, session, identity, *, on_upload=None):
         ip = ipaddress.ip_address(record["ip"])
@@ -784,7 +870,7 @@ class Remote:
             if self.on_upload:
                 self.on_upload(None)
 
-    def container(self, folder, script, write=False):
+    def container(self, folder, script, write=False, *, comparison=False):
         mount = self.root + "/" + folder + ":/patient:" + ("rw" if write else "ro")
         args = [
             *self.docker,
@@ -803,6 +889,10 @@ class Remote:
             "-v",
             mount,
         ]
+        if comparison:
+            if write or script != "patient.py" or folder != "current":
+                raise ValueError("Comparison requires read-only original and edited checkpoints")
+            args.extend(["-v", self.root + "/original:/original:ro"])
         if write:
             args += ["--user", self.run(["id", "-u"]).strip() + ":" + self.run(["id", "-g"]).strip()]
         else:
@@ -818,10 +908,7 @@ class Remote:
         return json.loads(result)
 
     @contextlib.contextmanager
-    def _patient_stream(self, script, timeout):
-        import select
-
-        args = self.container("current", script)
+    def _patient_process(self, args):
         with subprocess.Popen(
             ["ssh", *self.opts, self.host, shlex.join(args)],
             stdin=subprocess.PIPE,
@@ -829,6 +916,33 @@ class Remote:
             stderr=subprocess.DEVNULL,
             text=True,
         ) as proc:
+            try:
+                yield proc
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    proc.stdin.close()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    @contextlib.contextmanager
+    def comparison(self):
+        args = self.container("current", "patient.py", comparison=True) + ["--compare"]
+        with self._patient_process(args) as proc:
+            events = comparison_events(proc.stdout)
+            if next(events).get("ready") is not True:
+                raise ValueError("Both patients must be ready before comparison")
+
+            def send(payload):
+                proc.stdin.write(json.dumps(payload, allow_nan=False) + "\n")
+                proc.stdin.flush()
+
+            yield ComparisonChat(send, events)
+
+    @contextlib.contextmanager
+    def _patient_stream(self, script, timeout):
+        with self._patient_process(self.container("current", script)) as proc:
             def request(payload):
                 proc.stdin.write(json.dumps(payload, allow_nan=False) + "\n")
                 proc.stdin.flush()
@@ -844,14 +958,7 @@ class Remote:
                     raise RuntimeError("Isolated patient process exited")
                 return json.loads(line)
 
-            try:
-                yield request
-            finally:
-                proc.stdin.close()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            yield request
 
     @contextlib.contextmanager
     def interviews(self):

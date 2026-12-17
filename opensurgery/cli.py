@@ -31,6 +31,7 @@ from .terminal import BLURB, IDLE_SHUTDOWN, MENU, PATIENT, SURGEON, InputCancell
 KEEP_GPU = "Pause and exit · keep GPU running"
 SINGLE = "Single surgeon"
 LEAD = "Lead + sub-agent team"
+COMPARE = "Compare original and edited"
 
 
 class Workbench:
@@ -267,6 +268,8 @@ class Workbench:
                     if state["status"] == "Edited":
                         options.insert(0, "Read research summary")
                         options.append("Evaluate on this GPU")
+                    if state.get("steps"):
+                        options.append(COMPARE)
                 action = self.pick("GPU running · billing continues", options)
                 if action == "Terminate instance":
                     confirm = True
@@ -283,6 +286,8 @@ class Workbench:
                     self.show_summary(state)
                 elif action == "Evaluate on this GPU":
                     self.evaluate_staged(state)
+                elif action == COMPARE:
+                    self.compare_staged(state)
                 elif action in ("Continue research", "Resume surgery"):
                     if state["status"] == "Edited":
                         if not workflow.analysis(self.session, state):
@@ -899,7 +904,7 @@ class Workbench:
         self.ui.say(f"Session {name} saved locally. Use /run surgery to continue if preparation stops.")
         self.run_surgery()
 
-    def pick_session(self, label="Select session"):
+    def pick_session(self, label="Select session", *, edited_only=False):
         sessions = sorted(
             (HOME / "sessions").glob("*/session.json"), key=lambda p: p.stat().st_mtime, reverse=True
         )
@@ -908,8 +913,13 @@ class Workbench:
         options = {}
         for path in sessions:
             state = read(path)
+            if edited_only and not state.get("steps"):
+                continue
             status = "Paused · GPU billing" if standby.marker(state.get("lease")) else state["status"]
             options[f"{state['name']} · {status} · {path.parent.name[:8]}"] = path.parent
+        if not options:
+            raise ValueError("Chat requires a session with at least one saved weight edit. "
+                             "Publishing to Hugging Face is optional.")
         return options[self.pick(label, list(options))]
 
     def delete_session(self):
@@ -1014,7 +1024,7 @@ class Workbench:
             self.run_surgery()
         else:
             self.ui.say(
-                "Session loaded. Use /evaluate patient, /chat with patient, /publish checkpoint or /report."
+                "Session loaded. Use /compare patients, /chat with patient, /evaluate patient or /report."
             )
 
     def resume_gpu(self, saved):
@@ -1920,7 +1930,68 @@ class Workbench:
         workflow.audit_report(self.session, state)
         self.ui.say("Published revision " + state["published_revision"])
 
-    def evaluate(self, chat):
+    def compare_staged(self, state):
+        if not state["steps"]:
+            raise ValueError("Save a checkpoint edit before comparing patients.")
+        original = {name: Path(path) for name, path in state["files"].items()}
+        size = sum(path.stat().st_size for path in original.values())
+        memory, disk = cloud.comparison_requirements(size)
+        self.ui.say(f"{state['patient']} · original and checkpoint after {len(state['steps'])} edits\n"
+                    f"Two models on one GPU · estimated minimum {memory} GB VRAM and {disk} GiB disk.")
+        if self.worker is not None:
+            quote = self.quote or {}
+            if quote.get("gpu_gb", 0) < memory or quote.get("storage_gib", 0) < disk:
+                self.ui.say("This rental lacks confirmed capacity for both models. "
+                            "Use /compare patients after ending the rental for a new quote.",
+                            style="class:pause")
+                return
+        remote = self.staged_worker(state, "comparison", 15, 0 if self.original_staged else size)
+        if remote is None:
+            return
+        previous = state["mode"]
+        state["mode"] = "Comparing patients"
+        save(self.session / "session.json", state)
+        try:
+            if not self.original_staged:
+                self.ui.say("Transferring the original checkpoint to the GPU…")
+                remote.stage(original, "original")
+                self.original_staged = True
+            if self.ui.paused.is_set():
+                return
+            self.ui.say("Loading both patients on the GPU…")
+            with remote.comparison() as chat:
+                self.ui.say("Original on the left · Edited on the right · same prompt, separate histories. "
+                            "Use /reset for a fresh comparison. Enter on an empty line ends chat.")
+                while not self.ui.paused.is_set():
+                    msg = self.ui.ask("Original │ Edited · /reset · Enter to finish")
+                    if not msg or self.ui.paused.is_set():
+                        break
+                    if msg.casefold() == "/reset":
+                        chat.reset()
+                        self.ui.say("Both histories cleared. The next prompt starts a fresh comparison.")
+                        continue
+                    if len(msg) > 12000:
+                        self.ui.say("Use up to 12,000 characters per prompt.", style="class:pause")
+                        continue
+                    self.ui.say("You · " + msg)
+                    self.ui.show_pair("", "")
+                    left = right = ""
+                    try:
+                        left, right, complete = chat.ask(msg, self.ui.show_pair)
+                    finally:
+                        self.ui.show_pair(left, right, finished=True)
+                    if not complete:
+                        self.ui.say("Incomplete pair · this turn was omitted from both chat histories.",
+                                    style="class:pause")
+                    else:
+                        self.ui.say("Identical replies" if left == right else "Replies differ")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Patient comparison stopped. {error}") from error
+        finally:
+            state["mode"] = previous
+            save(self.session / "session.json", state)
+
+    def evaluate(self, chat, *, compare=False):
         with self.locked_state() as state, self.rental_scope(state):
             if not state["steps"]:
                 raise ValueError("Edit the patient before evaluating")
@@ -1928,7 +1999,9 @@ class Workbench:
                 raise ValueError("Recover the existing rental first")
             keys = credentials()
             hub.restore(state, keys["HF_TOKEN"], on_download=self.update_download)
-            if chat:
+            if compare:
+                self.compare_staged(state)
+            elif chat:
                 remote = self.staged_worker(state, "evaluation", 15)
                 if remote is None:
                     return
@@ -2002,6 +2075,7 @@ class Workbench:
                 "Finish review",
                 "Discuss findings with surgeon",
                 "Evaluate on this GPU",
+                COMPARE,
                 "Continue investigation",
                 "Request weight adjustments",
             ]
@@ -2013,6 +2087,8 @@ class Workbench:
             elif decision == "Evaluate on this GPU":
                 if not self.evaluate_staged(state):
                     return False
+            elif decision == COMPARE:
+                self.compare_staged(state)
             elif decision == "Continue investigation":
                 self.request_more_evidence(state)
                 return True
@@ -2100,8 +2176,20 @@ class Workbench:
                         )
         elif cmd == "/publish checkpoint":
             self.publish()
-        elif cmd in ("/evaluate patient", "/chat with patient"):
-            self.evaluate(cmd == "/chat with patient")
+        elif cmd in ("/chat with patient", "/compare patients"):
+            if not self.session or not self.state().get("steps"):
+                self.session = self.pick_session("Choose an edited patient", edited_only=True)
+                layers.bind(self.ui, self.session, self.state())
+            if standby.marker(self.state().get("lease")):
+                self.ui.say("Reconnect and choose Compare original and edited to reuse this rental.")
+                self.resume_gpu(self.state())
+                return
+            compare = cmd == "/compare patients" or self.pick(
+                "Patient chat", ["Edited patient only", COMPARE]
+            ) == COMPARE
+            self.evaluate(True, compare=compare)
+        elif cmd == "/evaluate patient":
+            self.evaluate(False)
         elif cmd == "/grade evaluation":
             with self.locked_state() as state:
                 self.review(state)

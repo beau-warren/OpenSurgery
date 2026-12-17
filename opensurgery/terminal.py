@@ -36,6 +36,7 @@ IDLE_SHUTDOWN = 60 * 60
 ACTIVITY = "class:activity"
 SURGEON = "class:surgeon"
 PATIENT = "class:patient"
+COMPARISON = "class:comparison"
 LOGO = r"""
   ___  ____  _____ _   _ ____  _   _ ____   ____ _____ ______   __
  / _ \|  _ \| ____| \ | / ___|| | | |  _ \ / ___| ____|  _ \ \ / /
@@ -62,6 +63,7 @@ MENU = [
     "/publish checkpoint",
     "/evaluate patient",
     "/chat with patient",
+    "/compare patients",
     "/grade evaluation",
     "/report",
     "/recover GPU",
@@ -149,6 +151,31 @@ def wrap_transcript(line, width):
         yield part[start:]
 
 
+def comparison_rows(pair, width):
+    """Reflow both answers from the original text whenever the terminal resizes."""
+    def column(text, size):
+        for line in (text or "…").splitlines():
+            clean = "".join(char if char.isprintable() else " " for char in line)
+            yield from wrap_transcript(clean, size)
+
+    labels = ("ORIGINAL", "EDITED")
+    if width < 43:
+        for label, text in zip(labels, pair, strict=True):
+            yield COMPARISON, label
+            for row in column(text, width):
+                yield PATIENT, row
+        return
+    left = (width - 3) // 2
+    right = width - left - 3
+
+    def join(a, b):
+        return a + " " * (left - get_cwidth(a)) + " │ " + b
+
+    yield COMPARISON, join(*labels).ljust(width)
+    for a, b in zip_longest(column(pair[0], left), column(pair[1], right), fillvalue=""):
+        yield PATIENT, join(a, b)
+
+
 class Transcript(FormattedTextControl):
     def __init__(self, terminal):
         super().__init__(lambda: terminal.visible(fill=True))
@@ -216,6 +243,8 @@ class Terminal:
     def __init__(self):
         self.lines = []
         self.wrapped = []
+        self.live_pair = None
+        self.live_rows = 0
         self.wrap_width = self.wrapped_count = 0
         self.scroll = 0
         self.layer_view = False
@@ -463,6 +492,7 @@ class Terminal:
                     "activity": "bg:#d2d7da #000000",
                     "surgeon": "bg:#292d30 #ffffff",
                     "patient": "bg:#292d30 #ff6262",
+                    "comparison": "bg:#16343a #dbfff6 bold",
                     "header": "bg:#000000 #f6f2e6 bold",
                     "layer-band": "bg:#28343d #f6f2e6 bold",
                     "title-shadow": "#af0000 nobold",
@@ -697,13 +727,25 @@ class Terminal:
             self.wrap_width = width
             self.wrapped_count = 0
             self.wrapped.clear()
+            self.live_rows = 0
         with self.guard:
             lines = self.lines[self.wrapped_count :]
+            live = self.live_pair
         before = len(self.wrapped)
+        if self.live_rows:
+            del self.wrapped[-self.live_rows:]
+            self.live_rows = 0
         for style, line in lines:
-            self.wrapped.extend((style, part) for part in wrap_transcript(line, width))
+            if style == COMPARISON:
+                self.wrapped.extend(comparison_rows(line, width))
+            else:
+                self.wrapped.extend((style, part) for part in wrap_transcript(line, width))
+        if live is not None:
+            start = len(self.wrapped)
+            self.wrapped.extend(comparison_rows(live, width))
+            self.live_rows = len(self.wrapped) - start
         if before and self.scroll:
-            self.scroll += len(self.wrapped) - before
+            self.scroll = max(0, self.scroll + len(self.wrapped) - before)
         self.wrapped_count += len(lines)
 
     def visible(self, *, fill=False):
@@ -726,6 +768,16 @@ class Terminal:
                 (style, "".join(ch if ch.isprintable() else " " for ch in line))
                 for line in str(message).splitlines()
             )
+        self.app.invalidate()
+
+    def show_pair(self, original, edited, *, finished=False):
+        with self.guard:
+            if finished:
+                self.live_pair = None
+                if original or edited:
+                    self.lines.append((COMPARISON, (original, edited)))
+            else:
+                self.live_pair = (original, edited)
         self.app.invalidate()
 
     def request_pause(self):
