@@ -168,10 +168,18 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
     cells = 0
     actions = 0
     requested = object()
+    notebook_first = bool(session and final_field == "pairs" and session.log["passes"] < session.limit)
 
     def check_turn(response):
-        nonlocal cells
+        nonlocal cells, notebook_first
         if session and isinstance(response, dict):
+            if notebook_first and set(response) in ({"confirm"}, {"defer_forward"}):
+                action = next(iter(response))
+                reason = text_field(response, action, 600)
+                data["observations"].append({action: reason})
+                session.ui.say("Notebook · " + reason, style=SURGEON)
+                notebook_first = False
+                return None
             if any(key in response for key in study.TOOLS):
                 if final_field in response or actions >= 400:
                     raise ValueError("Return the final proposal separately without a notebook action.")
@@ -183,6 +191,12 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             if final_field in response:
                 if final_field == "edits":
                     response["edits"] = study.prepare(response["edits"], catalog)
+                    if (any(e["op"] == "project_out" and e["value"] > 1 for e in response["edits"])
+                            and not session.paired_pass(response["edits"])):
+                        raise ValueError(
+                            "Before submitting a gain above 1, test this exact draft using generate "
+                            "with model both. Otherwise conclude with edits [] and a next_test."
+                        )
                     for edit in response["edits"]:
                         selected[edit["tensor"]] = catalog[edit["tensor"]]
                 elif isinstance(response.get("trials"), list):
@@ -236,6 +250,18 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
         prompt = instruction
         if session:
             data["study"] = session.context()
+            if notebook_first and session.log["passes"] < session.limit:
+                # Plan in the notebook before showing the narrower matched-round menu.
+                prompt = (
+                    "Start this round in the research notebook. Follow study.next_action. "
+                    "Return one Python, stage or forward request at a time. Use successive batches of "
+                    "matched contexts to localize a shared direction, isolate effects and assess a "
+                    "reversible draft. Keep passes for confirmation. When ready to design a small "
+                    'matched round, return {"confirm":"what to test and why"}. If remaining '
+                    "budget, earlier evidence or a tool limitation makes another pass unhelpful, "
+                    'return {"defer_forward":"specific reason"} to proceed directly to confirmation.'
+                    + study.HELP
+                )
             if session.fallback is not None:
                 prompt += " NumPy unavailable. For Python only use this restricted calculator instead." + lab.HELP
         result = checked_reply(
@@ -245,7 +271,10 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
         if isinstance(result, tuple) and result[0] is requested:
             # Keep GPU and provider errors outside the response correction loop.
             try:
-                session.handle(result[1])
+                entry = session.handle(result[1])
+                info = entry.get("summary", {})
+                if info.get("model") == "both" and info["type"] == "generate":
+                    notebook_first = False
             except InputCancelled:
                 raise
             except ValueError as error:

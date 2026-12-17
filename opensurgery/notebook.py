@@ -92,7 +92,7 @@ def command(catalog, files, results):
         for folder in (base, base.with_suffix(".libs")):
             if folder.is_dir():
                 args.extend(["--ro-bind", str(folder), "/packages/" + folder.name])
-    for file in ("kernel.py", "weights.py"):
+    for file in ("kernel.py", "weights.py", "traces.py"):
         args.extend(
             [
                 "--ro-bind",

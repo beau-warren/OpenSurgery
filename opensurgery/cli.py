@@ -926,7 +926,9 @@ class Workbench:
                 self.ui.say(message)
             check = record.get("validation", {})
             if check and "summary" not in check:
-                self.ui.say(f"Fresh validation · {len(check.get('results', []))}/4 comparisons saved")
+                total = 2 * len(check.get("pairs", []))
+                self.ui.say(f"Fresh validation · {len(check.get('results', []))}/{total} comparisons saved"
+                            if total else "Fresh validation · preparing reserved pairs")
             self.ui.say(record["proposal"]["hypothesis"], style=SURGEON)
             for batch, report in record.get("specialists", {}).items():
                 self.ui.say(f"Specialist reviews · batch {batch} · " + ", ".join(report["reviews"]))
@@ -1373,7 +1375,9 @@ class Workbench:
                 for line in regions.summary(current):
                     self.ui.say(line)
                 if automatic and proposal["edits"]:
-                    check = current["validation"] = dict(candidate=proposal, surgeon=state["surgeon"])
+                    check = current["validation"] = dict(
+                        candidate=proposal, surgeon=state["surgeon"], pair_count=validation.PAIR_COUNT
+                    )
                     save(path, rounds)
             if check is not None:
                 if self.ui.paused.is_set():
@@ -1383,7 +1387,10 @@ class Workbench:
                         state.get("training"), read(self.session / "baselines.json", []), rounds
                     )
                     excluded.update(study.used_prompts(self.session))
-                    check.update(validation.prepare(engine, state["goal"], excluded.union(held_out), self.ui))
+                    check.update(validation.prepare(
+                        engine, state["goal"], excluded.union(held_out), self.ui,
+                        count=check.get("pair_count", 2),
+                    ))
                     if notebook:
                         notebook.reserve(pair[k] for pair in check["pairs"] for k in ("prompt", "control"))
                     save(path, rounds)
@@ -1404,7 +1411,7 @@ class Workbench:
                     return
                 if "grades" not in check:
                     with layers.focus(self.ui, [("Lead review", e) for e in check["candidate"]["edits"]]):
-                        validation.assess(engine, state["goal"], check, self.ui)
+                        validation.assess(engine, state["goal"], check, self.ui, lambda: save(path, rounds))
                     check["reviewer"] = state["surgeon"]
                     save(path, rounds)
                 proposal = validation.decision(check)

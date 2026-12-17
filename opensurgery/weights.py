@@ -18,7 +18,8 @@ PROJECTION_HELP = (
     ' A 2D matrix also supports {"tensor":"...", "op":"project_out", "columns":[2,7], '
     '"basis":[2,7,9], "value":0.5, "reason":"..."}. Omit start and count. '
     "For each selected column w, subtract value * u * (u.T @ w), where u is the normalized "
-    "mean of the original basis columns. Use a gain in [0,1], 1–128 unique zero-based "
+    "mean of the original basis columns. Use a gain in [0,6]. Above 1 reverses the component, "
+    "so first test smaller gains and unrelated controls. Use 1–128 unique zero-based "
     "indices in each list and only one operation on this matrix per combined intervention."
 )
 
@@ -143,8 +144,8 @@ def validate(edit, catalog):
         raise ValueError("Weight operation requires a finite value")
     if edit.get("op") == "project_out":
         shape = catalog[edit["tensor"]]["shape"]
-        if len(shape) != 2 or not 0 <= value <= 1:
-            raise ValueError("Projection requires a 2D tensor and a gain between 0 and 1")
+        if len(shape) != 2 or not 0 <= value <= 6:
+            raise ValueError("Projection requires a 2D tensor and a gain between 0 and 6")
         if "direction" in edit:
             vector = edit["direction"]
             if ("basis" in edit or not isinstance(vector, list) or not 0 < len(vector) == shape[0] <= 16384

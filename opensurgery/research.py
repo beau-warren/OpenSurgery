@@ -13,11 +13,12 @@ from .terminal import ACTIVITY, PATIENT, SURGEON, transcript_text
 
 def edit_operation(edit, index):
     if edit["op"] == "project_out":
+        warning = " (reverses the component)" if edit["value"] > 1 else ""
         if "direction" in edit:
             return (f"{index}. {edit['tensor']} · {weights.location(edit)} · subtract "
-                    f"{edit['value']} × each column's projection along this direction")
+                    f"{edit['value']} × each column's projection along this direction{warning}")
         return (f"{index}. {edit['tensor']} · {weights.location(edit)} · subtract "
-                f"{edit['value']} × the component along the normalized mean of the basis columns")
+                f"{edit['value']} × the component along the normalized mean of the basis columns{warning}")
     start, count = edit["start"], edit["count"]
     positions = str(start) if count == 1 else f"{start}–{start + count - 1}"
     action = {"scale": "multiply by", "add": "add", "set": "set to"}[edit["op"]]
@@ -251,6 +252,14 @@ def study_sections(session, goal):
             mode = "Token scoring" if scoring else "Generation"
             yield (f"<h4>Pass {number} · {mode} · {info['n']} examples</h4>"
                    f"<p>{escape(entry['purpose'])}</p>")
+            if capture := info.get("activations"):
+                blocks = ", ".join(map(str, capture["layers"]))
+                signals = "block outputs and MLP inputs" if capture["mlp"] else "block outputs"
+                tokens = "consumed answer" if mode == "Generation" else "supplied"
+                yield (f"<p>Recorded {signals} in blocks {escape(blocks)}. "
+                       f"Mean over available {tokens} tokens in [{capture['start']}, {capture['stop']}).</p>")
+            if info.get("draft_id"):
+                yield f"<p>Draft fingerprint <code>{escape(info['draft_id'])}</code></p>"
             for side, label in (("original","Original"),("edited","Draft")):
                 if side not in info:
                     continue

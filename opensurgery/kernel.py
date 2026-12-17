@@ -11,6 +11,7 @@ from pathlib import Path
 
 def serve():
     import numpy as np
+    import traces
     import weights
 
     config = json.loads(sys.stdin.readline())
@@ -56,7 +57,7 @@ def serve():
     def read_pass(number):
         if type(number) is not int or number < 1:
             raise ValueError("Use a positive pass number")
-        return json.loads(Path(f"/results/{number}.json").read_text())
+        return traces.unpack(json.loads(Path(f"/results/{number}.json").read_text()))
 
     def edited():
         return list(edits)
@@ -81,6 +82,8 @@ def serve():
         drop_edit=drop_edit,
         edited=edited,
         read_pass=read_pass,
+        rank_writers=traces.rank_writers,
+        matched_control=traces.matched_control,
         set_inputs=set_inputs,
         practice=config["practice"],
         topk=lambda x, k: np.argsort(-np.asarray(x), kind="stable")[:k],

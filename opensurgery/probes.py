@@ -9,9 +9,10 @@ import torch
 import transformers
 
 if __package__:
-    from . import patient, weights
+    from . import patient, traces, weights
 else:
     import patient
+    import traces
     import weights
 
 
@@ -438,17 +439,28 @@ def forward_batch(tokenizer, model, request):
     ):
         raise ValueError("Save a draft before requesting edited measurements")
 
-    def run():
-        if request["type"] == "teacher_forced":
-            return [read_sequence(tokenizer, model, t, request) for t in prompts]
-        if request["type"] != "generate":
-            raise ValueError("Unknown forward pass")
+    if request["type"] not in ("generate", "teacher_forced"):
+        raise ValueError("Unknown forward pass")
+    generated = request["type"] == "generate"
+    config = traces.options(request["activations"]) if "activations" in request else None
+
+    def one(i, text):
+        if not generated:
+            return read_sequence(tokenizer, model, text, request)
         if request.get("sampling") == "paper":
-            return [patient.sample(tokenizer, model, t, request["max_tokens"], request["seed"] + i)
-                    for i,t in enumerate(prompts)]
-        if paired:
-            # Matched single-row shapes for a fair before/after comparison.
-            return [patient.generate(tokenizer, model, t, request["max_tokens"]) for t in prompts]
+            return patient.sample(tokenizer, model, text, request["max_tokens"], request["seed"] + i)
+        return patient.generate(tokenizer, model, text, request["max_tokens"])
+
+    def run():
+        if config:
+            captured = []
+            for i, text in enumerate(prompts):
+                with traces.capture(model, config, generated) as stats:
+                    row = one(i, text)
+                captured.append(dict(row, activations=stats))
+            return captured
+        if not generated or paired or request.get("sampling") == "paper":
+            return [one(i, text) for i, text in enumerate(prompts)]
         result = []
         while len(result) < len(prompts):
             result.extend(patient.interview_batch(tokenizer, model, prompts[len(result):], request["max_tokens"]))

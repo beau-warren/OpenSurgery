@@ -539,6 +539,8 @@ class Measurements:
         return dict(fingerprints(raw, row), decoding="greedy, batch 1")
 
     def forward(self, spec):
+        from . import traces
+
         result = self.request({"forward": spec})
         if not isinstance(result, dict) or result.get("error"):
             raise RuntimeError("Research worker failed. Check the GPU and resume from the last saved pass.")
@@ -561,6 +563,8 @@ class Measurements:
                 elif (not row.get("token_logprobs") or len(row["token_logprobs"]) + 1 != len(row.get("token_ids", []))
                       or not isinstance(row.get("mean_logprob"), (int, float))):
                     raise ValueError("Incomplete token scores")
+                if "activations" in spec:
+                    traces.vectors(row, spec["activations"], spec["type"] == "generate")
         if "edited" in sides and type(result.get("changed_weights")) is not int:
             raise ValueError("Missing draft change count")
         json.dumps(result, allow_nan=False)
@@ -696,7 +700,7 @@ class Remote:
                     raise
                 time.sleep(3)
         self.docker = self.docker_command()
-        for file in ("Dockerfile.patient", "patient.py", "weights.py", "probes.py"):
+        for file in ("Dockerfile.patient", "patient.py", "weights.py", "probes.py", "traces.py"):
             self.copy(PACKAGE / file, "build/" + file)
         self.run(
             [
