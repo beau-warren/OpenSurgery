@@ -16,26 +16,9 @@ def serve():
     config = json.loads(sys.stdin.readline())
     inventory = config["inventory"]
     edits = {}
-    headers = {}
 
-    def load_original(name):
-        path = inventory[name]
-        if path not in headers:
-            headers[path] = weights.header(path)
-        offset, meta = headers[path]
-        entry = meta[name]
-        matrix = np.memmap(
-            path,
-            mode="r",
-            dtype=weights.DTYPES[entry["dtype"]],
-            offset=offset + entry["data_offsets"][0],
-            shape=tuple(entry["shape"]),
-        )
-        return (
-            np.asarray(matrix, dtype=np.float32).copy()
-            if matrix.dtype == np.float32
-            else matrix.astype(np.float32)
-        )
+    def load_original(name, start=0, stop=None):
+        return weights.read_tensor(inventory[name], start, stop)
 
     def load(name):
         result = load_original(name)
@@ -119,6 +102,8 @@ def serve():
                     )
                     if value is not None:
                         print(repr(value))
+                    # Do not keep an unassigned output array alive across later cells.
+                    del value
                 else:
                     exec(compile(tree, "<notebook>", "exec"), scope)
             response = dict(
@@ -128,6 +113,11 @@ def serve():
             if batch:
                 response["batch"] = batch
             result = json.dumps(response, allow_nan=False)
+        except MemoryError:
+            result = json.dumps(dict(error=(
+                "Notebook memory limit reached. Delete unused arrays with del and read fewer "
+                "rows using load_original(name, start, stop). The saved checkpoint is unchanged."
+            )))
         except Exception as error:
             result = json.dumps(
                 dict(error=(type(error).__name__ + " · " + str(error))[:600])

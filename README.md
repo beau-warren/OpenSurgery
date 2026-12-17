@@ -110,6 +110,8 @@ Use `/research passes` to choose 10, 25 or 50 successful exploratory passes per 
 
 For the persistent notebook, install Bubblewrap on Linux (on Debian, `sudo apt install bubblewrap`) and use a virtual environment created with the system Python under `/usr/bin`. The kernel executes surgeon-generated Python with NumPy, isolated namespaces, no external network, read-only inputs, a small temporary filesystem, a 1.5 GiB address-space limit and a 30-second cell timeout. If this isolation cannot start, OpenSurgery uses the restricted calculator described below. The calculator can inspect weight arrays but cannot read full pass files or run general Python. The surgeon can still request measurements and stage structured edits.
 
+OpenSurgery validates each safetensors shard on the host. The notebook and calculator read the requested weights in blocks, so a shard can exceed the notebook's memory limit. The resulting arrays and temporary calculations still need to fit. For large tensors, the surgeon can read the first 128 rows of the original weights with `load_original(name, 0, 128)` or use `tensor(name, 0, 128)` in the restricted calculator.
+
 ## Try the weight-space tools offline
 
 Run `.venv/bin/python -m opensurgery.benchmark` from the repository root. It creates a small synthetic linear layer with a known unwanted direction, finds the eight unusually large columns, removes their shared direction and compares the output with the original clean layer. It also checks that the edit preview agrees with the saved values. The constructed task has 128 target inputs and 128 matched controls. The expected correct counts are 64 → 128 on targets and 128 → 128 on controls. This checks the implementation. Pretrained model behavior needs separate evaluation.

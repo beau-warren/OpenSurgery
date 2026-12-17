@@ -15,6 +15,7 @@ HELP = (
     '"purpose":"why this test matters"}. Each turn uses a private read-only numerical notebook. '
     "Use Python assignments and a final numeric expression (up to 256 numbers). Earlier variables "
     "persist in this notebook. Whole floating tensors, indexing, slices, lists of integer indices, "
+    "tensor(name, start, stop) for rows from start to stop exclusive, "
     ".T, .shape, + - * / @, abs, sqrt, mean, sum, std, norm, min, max (optional axis), dot, "
     "cosine of two vectors, topk(vector,k) returning descending indices, svd(matrix) returning "
     "(U,S,Vt) for up to 4M values, and tuple unpacking are available. No imports, code execution, "
@@ -23,6 +24,8 @@ HELP = (
 
 
 def cell(request, history, catalog, files):
+    from . import weights
+
     source, purpose = request.get("python"), request.get("purpose")
     if not isinstance(source, str) or not 1 <= len(source) <= 3000:
         raise ValueError("Use 1 to 3000 characters of numerical Python")
@@ -31,16 +34,12 @@ def cell(request, history, catalog, files):
     cells = [c["python"] for c in history if "python" in c and "result" in c]
     if len(cells) >= 8:
         raise ValueError("Conclude this experiment using the existing notebook")
-    inventory = {
-        n: str(Path(files[d["file"]]).resolve())
-        for n, d in catalog.items()
-        if d.get("file") in files
-    }
     record = dict(python=source, purpose=purpose)
     # Spawn a fresh interpreter, with no inherited credentials, handles or user site.
     # Only the trusted parser below can address the supplied checkpoint inventory.
     with SLOTS:
         try:
+            inventory = weights.notebook_inventory(catalog, files)
             worker = subprocess.run(
                 [sys.executable, "-I", "-B", str(Path(__file__).resolve())],
                 input=json.dumps(dict(cells=cells + [source], inventory=inventory)),
@@ -68,28 +67,18 @@ class Kernel:
         self.inventory = inventory
         self.variables = {}
         self.used = {}
-        self.headers = {}
+        self.arrays = {}
 
-    def tensor(self, name):
+    def tensor(self, name, start=0, stop=None):
         if name not in self.inventory:
             raise ValueError("Choose a tensor from this workspace's inventory")
-        if name not in self.used:
-            path = self.inventory[name]
-            if path not in self.headers:
-                self.headers[path] = weights.header(path)
-            offset, meta = self.headers[path]
-            entry = meta[name]
-            matrix = np.memmap(
-                path,
-                mode="r",
-                dtype=weights.DTYPES[entry["dtype"]],
-                offset=offset + entry["data_offsets"][0],
-                shape=tuple(entry["shape"]),
+        key = (name, start, stop)
+        if key not in self.arrays:
+            self.arrays[key] = weights.read_tensor(
+                self.inventory[name], start, stop, keep_double=True
             )
-            self.used[name] = np.asarray(
-                matrix, dtype=np.float64 if entry["dtype"] == "F64" else np.float32
-            )
-        return self.used[name]
+            self.used[name] = True
+        return self.arrays[key]
 
     def index(self, node):
         if isinstance(node, ast.Slice):
@@ -145,12 +134,13 @@ class Kernel:
             name = node.func.id
             if (
                 name == "tensor"
-                and len(node.args) == 1
+                and len(node.args) in (1, 3)
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, str)
+                and all(isinstance(a, ast.Constant) and type(a.value) is int for a in node.args[1:])
                 and not node.keywords
             ):
-                return self.tensor(node.args[0].value)
+                return self.tensor(*(arg.value for arg in node.args))
             args = [self.expression(a) for a in node.args]
             reduce = {
                 "norm": np.linalg.norm,
@@ -263,6 +253,8 @@ if __name__ == "__main__":
                 allow_nan=False,
             )
         )
+    except MemoryError:
+        print(json.dumps(dict(error="Calculator memory limit reached. Use tensor(name, start, stop) for fewer rows.")))
     except (SyntaxError, IndexError, ValueError, TypeError, ArithmeticError) as error:
         print(json.dumps(dict(error=str(error)[:240])))
     except Exception:

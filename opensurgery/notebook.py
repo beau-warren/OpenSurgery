@@ -13,6 +13,8 @@ import ml_dtypes
 import numpy
 import safetensors
 
+from . import weights
+
 MAX_MESSAGE = 2 << 20
 
 
@@ -99,8 +101,7 @@ def command(catalog, files, results):
         )
     args.extend(["--ro-bind", str(results.resolve()), "/results"])
     shards = {}
-    inventory = {}
-    for name, entry in catalog.items():
+    for entry in catalog.values():
         file = entry.get("file")
         if file not in files or not file.endswith(".safetensors"):
             continue
@@ -109,11 +110,10 @@ def command(catalog, files, results):
             args.extend(
                 ["--ro-bind", str(Path(files[file]).resolve(strict=True)), shards[file]]
             )
-        inventory[name] = shards[file]
     args.extend(
         ["--remount-ro", "/", "--", str(python), "-I", "-B", "-S", "/tools/kernel.py"]
     )
-    return args, inventory
+    return args, weights.notebook_inventory(catalog, files, shards)
 
 
 class Notebook:

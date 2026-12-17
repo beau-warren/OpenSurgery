@@ -55,6 +55,50 @@ def header(path):
     return 8 + size, {k: v for k, v in meta.items() if k in names}
 
 
+def notebook_inventory(catalog, files, mounts=None):
+    """Validate shards on the host. Send workers only the selected tensor ranges."""
+    # Even opening a safetensors header with safe_open can map the whole shard,
+    # which commonly exceeds the address-space limit of either CPU interpreter.
+    headers = {}
+    inventory = {}
+    for name, desc in catalog.items():
+        file = desc.get("file")
+        if file not in files or not file.endswith(".safetensors"):
+            continue
+        if file not in headers:
+            path = Path(files[file]).resolve(strict=True)
+            headers[file] = (mounts[file] if mounts is not None else str(path), *header(path))
+        source, base, entries = headers[file]
+        entry = entries.get(name)
+        if (not entry or entry["dtype"] not in DTYPES or entry["dtype"] != desc["dtype"]
+                or entry["shape"] != desc["shape"]):
+            raise ValueError("Notebook tensor differs from the inspected checkpoint")
+        inventory[name] = (source, base + entry["data_offsets"][0], entry["dtype"], entry["shape"])
+    return inventory
+
+
+def read_tensor(spec, start=0, stop=None, *, keep_double=False):
+    """Copy original rows into a private array, converting a bounded block at a time."""
+    path, offset, kind, shape = spec
+    rows = shape[0] if shape else 1
+    stop = rows if stop is None else stop
+    if type(start) is not int or type(stop) is not int or not 0 <= start < stop <= rows:
+        raise ValueError(f"Choose row bounds 0 <= start < stop <= {rows}")
+    dtype = np.dtype(DTYPES[kind])
+    width = math.prod(shape[1:])
+    count = (stop - start) * width
+    result = np.empty(count, dtype=np.float64 if keep_double and kind == "F64" else np.float32)
+    with open(path, "rb") as source:
+        source.seek(offset + start * width * dtype.itemsize)
+        for pos in range(0, count, BLOCK):
+            size = min(BLOCK, count - pos)
+            block = np.fromfile(source, dtype=dtype, count=size)
+            if block.size != size:
+                raise ValueError("Checkpoint changed or truncated while reading tensor")
+            result[pos : pos + size] = block
+    return result.reshape((stop - start, *shape[1:]) if shape else ())
+
+
 def inspect(files):
     catalog = {}
     for name, path in files.items():

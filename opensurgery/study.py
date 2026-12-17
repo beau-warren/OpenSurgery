@@ -28,7 +28,9 @@ handoff notes (up to 4000 characters). Be economical.
 * {"purpose":"...", "python":"W=load(NAMES[0])\\nprint(W.shape)"} runs an isolated CPU NumPy
 cell. Variables persist only while connected. np, NAMES, practice (training rows), load(name)
 with draft, load_original(name), edited(), save_edit(edit_dict) replacing that tensor's draft,
-drop_edit(name), read_pass(n) are available. Use small slices, 30 seconds per cell, no network.
+drop_edit(name), read_pass(n) are available. Reads now stream only the requested weights.
+After a memory error retry with load_original(name, start, stop) for just rows [start, stop).
+Delete unused arrays with del. 30 seconds per cell, no network.
 To construct a batch in Python, call set_inputs(strings, labels=None) then request a separate
 forward with "inputs":"notebook". Use {"purpose":"...", "forward":"resume"} for a pending pass.
 * {"purpose":"...", "stage":[...]} replaces your whole reversible draft, [] clears it.
