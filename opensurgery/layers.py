@@ -15,6 +15,19 @@ GREEN = "#68ef96 bold"
 YELLOW = "#ffcd54 bold"
 CYAN = "#61dbff bold"
 DIM = "#a1adb9 nobold"
+LEGEND = ((WHITE, "Idle"), (GREEN, "Active"), (YELLOW, "Trial"), (CYAN, "Saved"))
+
+
+def legend(width):
+    """Fit the complete key, keeping the colors even without room for swatches."""
+    for marker, gap in (("● ", "  "), ("● ", " "), ("", "  "), ("", " ")):
+        key = [
+            (style, (gap if i else "") + marker + label)
+            for i, (style, label) in enumerate(LEGEND)
+        ]
+        if sum(len(text) for _, text in key) <= width:
+            return key
+    return []
 
 
 def layer(name):
@@ -240,8 +253,13 @@ class LayerMap:
                 output.append((style, "│" if style == WHITE else "┃"))
                 if step > 1 and n != visible[-1]:
                     output.append(("", " " * (step - 1)))
-            if left + len(visible) < len(self.numbers):
+            clipped = left + len(visible) < len(self.numbers)
+            if clipped:
                 output.append((DIM, "›"))
+            used = positions[visible[-1]] + 1 + int(clipped)
+            inline = legend(width - used - 3)
+            if inline:
+                output.extend([("", "   "), *inline])
             limit = 3 if height >= 32 else 2 if height >= 26 else 1
             shown = [n for n in labels if n in positions][:limit]
             extra = len(labels) - len(shown)
@@ -272,6 +290,16 @@ class LayerMap:
                     size = max(1, width - len(suffix) - 2)
                     text = label if len(label) <= size + 1 else label[:size] + "…"
                     output.extend([(style, " " + text), (DIM, suffix)])
+            # Keep the connectors directly below the bars on crowded screens.
+            if not inline:
+                indent = start if width >= start + 34 else 1 if width >= 24 else 0
+                key = legend(width - indent)
+                output.append(("", "\n" + " " * indent))
+                if key:
+                    output.extend(key)
+                else:
+                    for i, (style, label) in enumerate(LEGEND):
+                        output.append((style, ("\n" if i == 2 else "") + " " + label))
             return output
 
     def details(self, width):

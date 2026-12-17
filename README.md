@@ -39,7 +39,7 @@ The transcript shows the surgeon’s questions and explanations in white and the
 
 ### Follow layer activity
 
-Once OpenSurgery identifies the model’s layers, the header shows one bar per layer. **White** means idle, **green** signals inspection or review, **yellow** marks a temporary weight test, and **cyan** marks a saved edit.
+Once OpenSurgery identifies the model’s layers, the header shows one bar per layer. A color key appears beside the bars or below them when space is tight. **Idle** (white) means no current activity. **Active** (green) means inspection or review. **Trial** (yellow) marks a temporary weight test, and **Saved** (cyan) marks a saved edit.
 
 `L7  N12, N85` means neurons 12 and 85 in layer 7. `H` identifies an attention head and `C` a matrix column. A whole-layer read shows just the layer and activity. An ordinary forward pass without a specific target leaves the bars alone.
 

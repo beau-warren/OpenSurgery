@@ -188,9 +188,8 @@ class LayerPanel(FormattedTextControl):
                    if width >= 40 else " ID   State    Tested")
         title = f" Layer activity  ·  {len(ui.layers.numbers)} layers"
         top = [(layers.WHITE, title[:width])]
-        if width >= len(title) + 34:
-            top.extend([(layers.WHITE, "     Idle"), (layers.GREEN, "   Active"),
-                        (layers.YELLOW, "   Trial"), (layers.CYAN, "   Saved")])
+        if key := layers.legend(width - len(title) - 3):
+            top.extend([("", "   "), *key])
         lines = [
             (layers.DIM, " N neuron   H head   C column"),
             (layers.DIM, " Scan/Test count distinct components. Last shows the latest research round."),
