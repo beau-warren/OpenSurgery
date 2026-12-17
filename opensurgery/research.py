@@ -240,7 +240,7 @@ def study_sections(session, goal):
             continue
         step = record["checkpoint"].get("step_count", 0)
         yield (f"<h3>Exploratory notebook · after {step} saved edits</h3>"
-               f"<p>One surgeon ran {record['cells']} cells and completed {record['passes']} passes. "
+               f"<p>The research notebook recorded {record['cells']} cells and {record['passes']} completed passes. "
                "Practice results guide the search. They do not measure held-out performance.</p>")
         for entry in record["entries"]:
             if "summary" not in entry:

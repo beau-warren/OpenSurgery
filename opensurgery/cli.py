@@ -686,7 +686,7 @@ class Workbench:
         return self.session if scope == "This session" else None
 
     def research_passes(self):
-        target = self.settings_target("single-surgeon research passes")
+        target = self.settings_target("research passes")
         with lock(target) if target else nullcontext():
             path = target / "session.json" if target else HOME / "preferences.json"
             state = read(path) if target else self.prefs
@@ -695,7 +695,7 @@ class Workbench:
                                f"{state.get('research_passes', 50)} passes")
             state["research_passes"] = study.PASS_LIMITS[choices.index(choice)]
             save(path, state)
-            self.ui.say(f"Single surgeon · {choice} total. Used passes still count. GPU budget unchanged.")
+            self.ui.say(f"Research notebook · {choice} total. Used passes still count. GPU budget unchanged.")
 
     def surgeon_mode(self):
         target = self.settings_target("surgeon mode")
@@ -1196,7 +1196,9 @@ class Workbench:
         ]
         measure = None
         notebook = None
-        if automatic and not surgeon.uses_team(state["surgeon"]) and isinstance(engine, surgeon.Surgeon):
+        # One study per goal and checkpoint. Delegation changes who can advise the
+        # surgeon, never the notebook, the pass allowance or the GPU worker.
+        if automatic and isinstance(engine, surgeon.Surgeon):
             def get_worker(minutes):
                 nonlocal measure
                 remote = self.staged_worker(state, "investigation", minutes)
@@ -1213,7 +1215,7 @@ class Workbench:
             engine.study = notebook
             resources.callback(delattr, engine, "study")
             resources.callback(notebook.close)
-            self.ui.say(f"Single surgeon · {notebook.log['passes']}/{notebook.limit} exploratory passes · "
+            self.ui.say(f"Research notebook · {notebook.log['passes']}/{notebook.limit} exploratory passes · "
                         f"{notebook.log['cells']}/{study.MAX_CELLS} notebook cells used")
         while not self.ui.paused.is_set():
             if self.worker and state["mode"] != "Surgeon review":
@@ -1348,7 +1350,7 @@ class Workbench:
                 discussion=workflow.surgeon_context(state),
                 investigations=investigation.evidence(
                     workflow.matching_rounds(rounds, state),
-                    full_replies=surgeon.uses_team(state["surgeon"]),
+                    full_replies=True,
                 ),
                 evaluation=workflow.grade_summary(self.session, state),
             )
