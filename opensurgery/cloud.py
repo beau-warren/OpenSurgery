@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import standby
+from ._version import __version__
 from .storage import SAVE_LOCK, safe_name, save
 
 PACKAGE = Path(__file__).parent.resolve()
@@ -75,7 +76,7 @@ class Lambda:
                 "Authorization": "Bearer " + self.key,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "OpenSurgery/0.1",
+                "User-Agent": f"OpenSurgery/{__version__}",
             },
             data=json.dumps(payload).encode() if payload is not None else None,
         )

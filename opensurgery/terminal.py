@@ -25,6 +25,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
 from . import team
+from ._version import __version__
 from .cloud import budget_usd
 from .menu import ChoiceMenu, menu_label
 
@@ -40,7 +41,7 @@ LOGO = r"""
 | |_| |  __/| |___| |\  |___) | |_| |  _ <| |_| | |___|  _ < | |
  \___/|_|   |_____|_| \_|____/ \___/|_| \_\\____|_____|_| \_\|_|
 """.strip("\n")
-BLURB = "A mechanistic interpretability harness for manually fine-tuning open source model weights."
+BLURB = f"OpenSurgery {__version__} · A mechanistic interpretability workbench for open-weight models."
 GPU_DOTS = {
     "Booting": ("ansibrightyellow", "● "),
     "Running": ("ansibrightgreen", "● "),

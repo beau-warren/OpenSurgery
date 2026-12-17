@@ -4,15 +4,15 @@
 
 OpenSurgery is a Linux terminal workbench for investigating and editing open-weight language models. A **surgeon** model proposes experiments and weight changes. You review the evidence and decide which changes to apply to the **patient** model.
 
-**2.0 research preview** · Use a separate checkout for experiments. The stable launcher follows `main` and will stay on that release. The preview skips automatic updates on this branch.
+**OpenSurgery 2.0** adds numerical notebooks, activation swaps and reversible edits to groups of weight columns. See [Research sources and credits](#research-sources-and-credits) for the work that inspired these tools.
 
 ## Install
 
 Use Linux on x86-64 or ARM64, Python 3.11 or newer with `venv` and `pip`, Git, and an interactive terminal. For remote GPU work, also install the OpenSSH client with `ssh`, `scp` and `ssh-keygen`. You need repository access if GitHub prompts you to sign in.
 
 ```bash
-git clone --depth 1 --single-branch --branch opensurgery-2.0 https://github.com/beau-warren/OpenSurgery-Workbench.git OpenSurgery-preview
-cd OpenSurgery-preview
+git clone --depth 1 --single-branch --branch main https://github.com/beau-warren/OpenSurgery-Workbench.git
+cd OpenSurgery-Workbench
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ./opensurgery.sh demo
@@ -94,9 +94,9 @@ To change an existing session before resuming it, finish any active rental, then
 
 ## Try the weight-space tools offline
 
-Run `.venv/bin/python -m opensurgery.benchmark` from the preview checkout. It creates a small synthetic linear layer with a known unwanted direction, finds the eight unusually large columns, removes their shared direction and compares the output with the original clean layer. It also checks that the edit preview agrees with the saved values. The constructed task has 128 target inputs and 128 matched controls. The expected correct counts are 64 → 128 on targets and 128 → 128 on controls. This checks the implementation. Pretrained model behavior needs separate evaluation.
+Run `.venv/bin/python -m opensurgery.benchmark` from the repository root. It creates a small synthetic linear layer with a known unwanted direction, finds the eight unusually large columns, removes their shared direction and compares the output with the original clean layer. It also checks that the edit preview agrees with the saved values. The constructed task has 128 target inputs and 128 matched controls. The expected correct counts are 64 → 128 on targets and 128 → 128 on controls. This checks the implementation. Pretrained model behavior needs separate evaluation.
 
-## Research tools in the preview
+## Research tools in OpenSurgery 2.0
 
 * **Numerical notebooks.** The lead can examine whole floating-point tensors using a restricted subset of Python. Regional specialists have independent notebooks limited to their assigned projections. A cell can select columns, compare vectors, rank norms or compute a reduced singular value decomposition. The workbench interprets permitted expressions in a separate CPU process with read-only tensor access. It rejects arbitrary code, imports, writes and file or network commands. Each calculation replays that notebook's previous successful cells. The lead has eight cells per design or assessment and specialists have four per assignment. Workers share one local slot, with a 1,200 MiB address-space limit and 12 CPU seconds per invocation. Large matrices can exceed this limit. Numeric results of up to 256 values per cell can go to the selected surgeon provider.
 * **Activation swaps.** A surgeon can request a head or MLP unit at a specific output projection. The worker transfers its activity at the final prompt position from the control into the target and vice versa. It measures the difference between two next-token logits before and after each transfer and checks that removing the hook restores the scores. The surgeon can specify two single-token labels. Automatically selected labels are exploratory. On supported attention layers, prompts up to 256 tokens also show the eight strongest positions for the final query.
@@ -121,7 +121,7 @@ When automatic research proposes edits, the harness freezes the candidate and as
 
 Validation adds eight paired comparisons and two surgeon requests per candidate, plus any retries. It uses the existing rental and budget, and saves each complete four-pass block. Resuming repeats an interrupted block. Use `/history` to check progress. These checks use the same surgeon model and a small sample. For a separate evaluation of generalization, reserve unseen cases for `/evaluate patient`. Individual rounds reviewed through `/investigate` and previously saved edit plans keep their existing approval flow.
 
-Automatic research reuses completed measurements within the same session, goal, checkpoint and protocol. Older records remain readable. Start a new research round to use the preview protocol. The target and control text must match exactly. Baselines must use the same screening setting, and a temporary test must use the same activation mask or weight change. A new intervention can reuse an earlier baseline. Reused results show the source round and do not count as fresh measurements. Changed wording can test a different behavior and runs separately. Use `/investigate` to review and approve a deliberate replication.
+Automatic research reuses completed measurements within the same session, goal, checkpoint and protocol. Existing sessions retain their history. New rounds use the 2.0 checks and collect fresh measurements when earlier rounds used the older protocol. The target and control text must match exactly. Baselines must use the same screening setting, and a temporary test must use the same activation mask or weight change. A new intervention can reuse an earlier baseline. Reused results show the source round and do not count as fresh measurements. Changed wording can test a different behavior and runs separately. Use `/investigate` to review and approve a deliberate replication.
 
 Automatic research asks the surgeon to correct an invalid reply or replace a duplicate experiment up to three times. Each correction is a new surgeon request and the GPU keeps billing while rented. If corrections fail, the workbench shows the reason in **bold red**. At **Terminate instance?**, choose **No** → **Continue research** to retry on the same GPU, or **Yes** to shut it down. You can retry a saved assessment later with `/run surgery` without repeating the measurements.
 
@@ -138,6 +138,22 @@ Use `/report` to regenerate the summary and `/open research paper` to view the p
 The research prompts helped select the edits. To check generalization, run `/evaluate patient` on independent prompts. [Example evaluation cases](examples/heldout.jsonl) show the JSONL format. Held-out answers and scores appear separately in the report. Keep session files private because they include full prompts and responses.
 
 Weight changes are experimental. Keep the original checkpoint and test unrelated capabilities as well as the target behavior.
+
+## Research sources and credits
+
+Rikiya Takehi, Jayden Teoh, Alex Zhang and Omar Khattab of MIT CSAIL inspired OpenSurgery’s numerical notebooks and directional edits with their research post [*Sparks of Weight-Space Programming: LLMs can natively read & write neural network weights*](https://rikiyat.github.io/blog/weight-space-programming/) (November 2026). In Experiment 8, the authors describe how a model identified a direction associated with repetitive generation in Qwen3.5-0.8B and removed it from selected columns in two layers. Their [experiment logs and scripts](https://github.com/RikiyaT/lm_understand-logs) document the procedure and results under `exp8_math/`.
+
+OpenSurgery implements its own `project_out` operation using the mean of selected basis columns. The [offline benchmark](opensurgery/benchmark.py) tests that operation on a synthetic layer. Its scores apply only to that constructed example. The Qwen results reported in Experiment 8 belong to Takehi and colleagues.
+
+### Related methods
+
+- **Causal tracing and model editing.** Kevin Meng, David Bau, Alex Andonian and Yonatan Belinkov, [*Locating and Editing Factual Associations in GPT*](https://arxiv.org/abs/2202.05262) (2022). The authors use interventions to locate computations involved in factual recall and introduce the ROME editing method.
+- **Activation patching.** Fred Zhang and Neel Nanda, [*Towards Best Practices of Activation Patching in Language Models: Metrics and Methods*](https://arxiv.org/abs/2309.16042) (2023 preprint). They examine how the intervention and scoring metric affect conclusions about model behavior.
+- **Directional interventions.** Andy Arditi, Oscar Obeso, Aaquib Syed, Daniel Paleka, Nina Panickssery, Wes Gurnee and Neel Nanda, [*Refusal in Language Models Is Mediated by a Single Direction*](https://arxiv.org/abs/2406.11717) (2024). They study how changing activity along a direction affects refusal behavior.
+
+### Citing a session report
+
+Credit the original researchers for the methods you use. For claims about your own run, identify the model and revision, the OpenSurgery commit, the prompts or dataset split, and the checkpoint hashes in `report.md`. Trace each comparison to its round in `investigations.json` and label any reused measurements. Keep exploratory findings separate from results on held-out prompts. Review session files for private data before sharing them.
 
 ## Costs and recovery
 

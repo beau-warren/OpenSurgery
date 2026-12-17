@@ -8,6 +8,8 @@ import asyncio
 import json
 import re
 
+from ._version import __version__
+
 DEFAULT_REVIEWERS = 4
 MAX_REVIEWERS = 50
 
@@ -101,7 +103,7 @@ async def exchange(process, cwd, model, prompt, notify):
         id=1,
         method="initialize",
         params={
-            "clientInfo": {"name": "opensurgery", "version": "0.1.0"},
+            "clientInfo": {"name": "opensurgery", "version": __version__},
             "capabilities": {"experimentalApi": True},
         },
     )
