@@ -240,11 +240,23 @@ def assess(engine, goal, check, ui, persist=None):
 def decision(check):
     candidate = check["candidate"]
     plan = dict(candidate, evidence=candidate["evidence"] + "\n" + check["summary"])
-    if not check["passed"] or not reproducible(check):
+    finalized = check.get("operator_finalized") is True
+    if finalized and (check.get("protocol") != 2 or len(check.get("pairs", [])) != PAIR_COUNT):
+        reason = "Final validation requires all 12 pairs with identity and restoration checks."
+        return dict(plan, edits=[], evidence=plan["evidence"] + "\n" + reason, stop_reason=reason)
+    if not reproducible(check) or (not check["passed"] and not finalized):
         plan.update(
             edits=[], stop_reason=check["summary"] + " Investigate an alternative."
         )
-    elif check.get("controls"):
+        return plan
+    if finalized:
+        if not all(row["changed_weights"] > 0 for row in check["results"][1::2]):
+            reason = "The candidate produced no weight change. Checkpoint unchanged."
+            return dict(plan, edits=[], evidence=plan["evidence"] + "\n" + reason, stop_reason=reason)
+        if not check["passed"]:
+            plan.update(experimental=True, risks="Below the usual validation threshold. "
+                        + plan.get("risks", "Unassessed"))
+    if check.get("controls"):
         hashes = check["results"][1].get("projection_hashes", {})
         plan["edits"] = [
             dict(e, expected_projection=hashes[e["tensor"]])

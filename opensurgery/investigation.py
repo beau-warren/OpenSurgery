@@ -272,6 +272,8 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             # Keep GPU and provider errors outside the response correction loop.
             try:
                 entry = session.handle(result[1])
+                if "pass_number" in entry and session.log["passes"] >= session.limit:
+                    raise study.PassLimitReached
                 info = entry.get("summary", {})
                 if info.get("model") == "both" and info["type"] == "generate":
                     notebook_first = False

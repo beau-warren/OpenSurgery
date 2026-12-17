@@ -156,7 +156,7 @@ class LayerMap:
                     self.history[number].screened.update(targets)
                     self.history[number].rounds.add(self.round)
 
-    def record(self, experiment):
+    def record(self, experiment, *, notebook=False):
         with self.lock:
             for part in parts(experiment):
                 number, targets = self.locate(part)
@@ -164,7 +164,8 @@ class LayerMap:
                     continue
                 row = self.history[number]
                 row.tested.update(targets)
-                row.rounds.add(self.round)
+                if not notebook:
+                    row.rounds.add(self.round)
                 if part.get("op"):
                     row.trials += 1
 
@@ -359,11 +360,25 @@ def tracker(ui):
 
 def bind(ui, session, state, catalog=None, rounds=None):
     if display := tracker(ui):
+        from . import study
+
         display.reset(
             read(session / "inventory.json", {}) if catalog is None else catalog,
             read(session / "investigations.json", []) if rounds is None else rounds,
             state.get("steps", []),
         )
+        for path in study.journal_paths(session):
+            for entry in read(path)["entries"]:
+                if not entry.get("summary", {}).get("draft_id"):
+                    continue
+                targets = entry.get("trial_targets")
+                if targets is None:  # Older notebooks kept coordinates only in pass files.
+                    try:
+                        targets = study.saved_edits(path.parent, entry)
+                    except (OSError, ValueError):
+                        continue
+                for target in targets:
+                    display.record(target, notebook=True)
 
 
 @contextmanager

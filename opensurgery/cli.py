@@ -10,7 +10,7 @@ import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cleanup, cloud, gemini, hub, investigation, layers, regions, research, standby, study, surgeon, team, updates, validation, weights, workflow
+from . import cleanup, cloud, conclusion, gemini, hub, investigation, layers, regions, research, standby, study, surgeon, team, updates, validation, weights, workflow
 from .desktop import install_shortcut
 from .menu import menu_label
 from .storage import (
@@ -692,12 +692,71 @@ class Workbench:
         with lock(target) if target else nullcontext():
             path = target / "session.json" if target else HOME / "preferences.json"
             state = read(path) if target else self.prefs
-            choices = [f"{n} passes" for n in study.PASS_LIMITS]
-            choice = self.pick("Exploratory passes per goal and checkpoint", choices,
-                               f"{state.get('research_passes', 50)} passes")
-            state["research_passes"] = study.PASS_LIMITS[choices.index(choice)]
+            amount = self.pass_amount("Exploratory passes per goal and checkpoint",
+                                      state.get("research_passes", 50))
+            state["research_passes"] = amount
             save(path, state)
-            self.ui.say(f"Research notebook · {choice} total. Used passes still count. GPU budget unchanged.")
+            self.ui.say(f"Research notebook · {amount} passes total. Used passes still count. GPU budget unchanged.")
+
+    def pass_amount(self, label, default):
+        choices = [f"{n} passes" for n in sorted(set(study.PASS_LIMITS) | {default})]
+        choice = self.pick(label, choices + ["Custom amount"], f"{default} passes")
+        if choice != "Custom amount":
+            return int(choice.split()[0])
+        while True:
+            text = self.ui.ask(label + " · whole number", str(default)).strip()
+            if text.isdecimal():
+                try:
+                    if (value := int(text)) > 0:
+                        return value
+                except ValueError:
+                    pass
+            self.ui.say("Enter a positive whole number of passes.", style="class:pause")
+
+    def review_pass_limit(self, state, engine, book, context):
+        used = book.log["passes"]
+        state["mode"] = "Pass limit review"
+        save(self.session / "session.json", state)
+        self.ui.say(f"Research cap reached · {used}/{book.limit} exploratory passes · preparing findings")
+        report = conclusion.briefing(engine, book, context)
+        if self.ui.paused.is_set():
+            return
+        self.ui.say(f"Findings · {report['findings']}\nRisks · {report['risks']}\n"
+                    f"Recommendation · {report['recommendation']}", style=SURGEON)
+        if state.get("lease"):
+            self.ui.say("GPU billing continues while you decide. F3 changes the budget.", style="class:pause")
+        self.ui.say("Finalizing ends discovery and tests one candidate on 12 fresh pairs. "
+                    "You review the results and approve the exact edits before any checkpoint change.")
+        extend = "Keep researching"
+        finish = "End discovery and finalize edits"
+        choice = self.pick(f"Pass {used} · PgUp to review findings", [extend, finish])
+        if choice == extend:
+            extra = self.pass_amount("Additional exploratory passes", 10)
+            if self.ui.paused.is_set():
+                return
+            book.limit = state["research_passes"] = used + extra
+            report.update(decision="Continue", new_limit=book.limit)
+            save(book.path, book.log)
+            state["mode"] = "Surgeon review"
+            save(self.session / "session.json", state)
+            self.ui.say(f"Continuing from pass {used} · new session cap {book.limit} · GPU budget unchanged")
+            return
+        if choice != finish or self.ui.paused.is_set():
+            return
+        self.ui.say("Discovery closed. Selecting the final candidate from saved experiments…")
+        candidate = conclusion.final_candidate(engine, book, context)
+        report.update(decision="Finalize", selection=candidate["evidence"])
+        save(book.path, book.log)
+        self.ui.say("Final selection · " + candidate["evidence"], style=SURGEON)
+        if not candidate["edits"]:
+            self.ui.say("No specific weights could be justified. The checkpoint is unchanged. "
+                        "Use /run surgery to revisit the decision.", style="class:pause")
+            return
+        for index, edit in enumerate(candidate["edits"], 1):
+            self.ui.say(research.edit_operation(edit, index))
+        state["mode"] = "Validating proposed edits"
+        save(self.session / "session.json", state)
+        return conclusion.new_round(book, candidate, state["surgeon"])
 
     def surgeon_mode(self):
         target = self.settings_target("surgeon mode")
@@ -904,6 +963,11 @@ class Workbench:
     def history(self):
         state = self.state()
         self.ui.say(f"Session history · {state['name']} · {state['status']}")
+        for path in study.journal_paths(self.session):
+            log = read(path)
+            for report in log.get("reviews", []):
+                self.ui.say(f"Pass {report['passes']} · {report.get('decision', 'Awaiting decision')} · "
+                            + report["findings"], style=SURGEON)
         for interview in read(self.session / "baselines.json", []):
             questions = interview["questions"]
             answered = sum(bool(q.get("patient_answer")) for q in questions)
@@ -1245,24 +1309,41 @@ class Workbench:
                 self.ui.say(f"Automatic research · round {number} on this checkpoint")
                 if lease := state.get("lease"):
                     context["remaining_gpu_minutes"] = round(cloud.remaining_minutes(lease), 1)
-            current = investigation.review(
-                self.session,
-                rounds,
-                matched[-1] if matched else None,
-                state=state,
-                checkpoint=workflow.checkpoint_identity(state),
-                context=context,
-                catalog=catalog,
-                files=files,
-                held_out=held_out + [
-                    pair[k] for record in rounds for pair in record.get("validation", {}).get("pairs", [])
-                    for k in ("prompt", "control")
-                ],
-                engine=engine,
-                ui=self.ui,
-                pick=self.pick,
-                automatic=automatic,
-            )
+            last = matched[-1] if matched else None
+            if last and last["status"] == "finalizing":
+                current = last
+                self.ui.say("Resuming final validation · discovery is closed.")
+            elif (notebook and notebook.log["passes"] >= notebook.limit
+                  and not (last and last["status"] == "measured" and last.get("validation"))):
+                current = self.review_pass_limit(state, engine, notebook, context)
+                if notebook.log["passes"] < notebook.limit:
+                    continue
+                if not current:
+                    return
+                rounds.append(current)
+                save(path, rounds)
+            else:
+                try:
+                    current = investigation.review(
+                        self.session,
+                        rounds,
+                        last,
+                        state=state,
+                        checkpoint=workflow.checkpoint_identity(state),
+                        context=context,
+                        catalog=catalog,
+                        files=files,
+                        held_out=held_out + [
+                            pair[k] for record in rounds for pair in record.get("validation", {}).get("pairs", [])
+                            for k in ("prompt", "control")
+                        ],
+                        engine=engine,
+                        ui=self.ui,
+                        pick=self.pick,
+                        automatic=automatic,
+                    )
+                except study.PassLimitReached:
+                    continue
             if not current or self.ui.paused.is_set():
                 return
             if display := layers.tracker(self.ui):
@@ -1345,7 +1426,9 @@ class Workbench:
                 save(self.session / "session.json", state)
                 if self.ui.paused.is_set():
                     return
-            current["status"] = "measured"
+            finalizing = current["status"] == "finalizing"
+            if not finalizing:
+                current["status"] = "measured"
             current["coverage_by_layer"] = regions.coverage(
                 catalog, workflow.matching_rounds(rounds, state)
             )
@@ -1371,7 +1454,10 @@ class Workbench:
                 with investigation.timed(current, "lead_seconds"), layers.focus(
                     self.ui, layers.review_targets(current)
                 ):
-                    proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
+                    try:
+                        proposal = engine.plan(planning, catalog, ui=self.ui if automatic else None)
+                    except study.PassLimitReached:
+                        continue
                 for line in regions.summary(current):
                     self.ui.say(line)
                 if automatic and proposal["edits"]:
@@ -1415,13 +1501,15 @@ class Workbench:
                     check["reviewer"] = state["surgeon"]
                     save(path, rounds)
                 proposal = validation.decision(check)
+                if finalizing:
+                    conclusion.complete_round(current)
             proposal["investigation_round"] = next(i for i, r in enumerate(rounds, 1) if r is current)
             workflow.save_plan(self.session, state, proposal)
             current.update(status="reviewed", assessment=proposal, reviewer=state["surgeon"])
             save(path, rounds)
             workflow.audit_report(self.session, state)
             self.ui.say("Surgeon assessment · " + proposal["evidence"], style=SURGEON)
-            if proposal["edits"] or self.ui.paused.is_set():
+            if finalizing or proposal["edits"] or self.ui.paused.is_set():
                 return
             if automatic:
                 if proposal.get("stop_reason"):
@@ -1603,6 +1691,16 @@ class Workbench:
                     return
             stop = "Pause session" if running else "Review later"
             approve = "Proceed with weight adjustments" if running else "Approve weight edits"
+            if plan.get("experimental"):
+                self.ui.say("Experimental edit · the candidate failed the normal validation threshold. "
+                            "Review the measured improvements and regressions above before proceeding.",
+                            style="class:pause")
+                if source:
+                    check = source["validation"]
+                    for i, (grade, side) in enumerate(zip(check["grades"], check["order"], strict=True), 1):
+                        if any(grade[k] not in ("tie", side) for k in ("target", "control")):
+                            self.ui.say(f"Review pair {i} · {grade['reason']}", style=SURGEON)
+                approve = "Approve experimental edits despite failed validation"
             self.ui.say(
                 "Waiting for your approval · Press PgUp to review the proposed weight changes.",
                 style="class:pause",

@@ -192,7 +192,7 @@ class LayerPanel(FormattedTextControl):
             top.extend([("", "   "), *key])
         lines = [
             (layers.DIM, " N neuron   H head   C column"),
-            (layers.DIM, " Scan/Test count distinct components. Last shows the latest research round."),
+            (layers.DIM, " Test includes group and notebook trials. Last shows the latest matched round."),
             ("class:layer-band", heading.ljust(width)),
             *body[self.offset:self.offset+height],
         ]

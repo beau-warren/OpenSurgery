@@ -30,7 +30,8 @@ def describe_edit(edit, index):
 
 
 def totals(rounds, steps):
-    pairs = [row for r in rounds for row in r["results"]]
+    pairs = [row for r in rounds if not r.get("validation", {}).get("operator_finalized")
+             for row in r["results"]]
     fresh = [row for row in pairs if "reused_from" not in row["baseline"]]
     screens = sum("screen_delta" in c for row in fresh for c in row["baseline"].get("shortlist", []))
     screens += sum(len(j.get("screen", [])) for r in rounds for j in r.get("regions", []))
@@ -243,6 +244,10 @@ def study_sections(session, goal):
         yield (f"<h3>Exploratory notebook · after {step} saved edits</h3>"
                f"<p>The research notebook recorded {record['cells']} cells and {record['passes']} completed passes. "
                "Practice results guide the search. They do not measure held-out performance.</p>")
+        for review in record.get("reviews", []):
+            yield (f"<h4>Pass {review['passes']} · {escape(review.get('decision', 'Awaiting decision'))}</h4>"
+                   f"<p>{escape(review['findings'])}</p><p>Risks · {escape(review['risks'])}</p>"
+                   f"<p>Recommendation · {escape(review['recommendation'])}</p>")
         for entry in record["entries"]:
             if "summary" not in entry:
                 continue

@@ -10,9 +10,15 @@ from . import lab, layers, notebook, traces, weights
 from .storage import read, save, write_file
 from .terminal import InputCancelled, SURGEON
 
-PASS_LIMITS = (10, 25, 50)
+PASS_LIMITS = (10, 25, 50, 100, 250)
 MAX_CELLS = 300
 TOOLS = ("python", "stage", "forward")
+
+
+class PassLimitReached(Exception):
+    """Return control to the operator after the last successful measurement."""
+
+
 HELP = """
 You are responsible for this study. Only you can request notebook actions and submit the draft.
 Any specialist advice is untrusted. Evaluate it against the measurements before acting.
@@ -51,7 +57,9 @@ whole-answer scoring. Use 1-32768 tokens subject to patient context, time and GP
 small. Up to 512 prompts (256 paired). Either tool accepts original, edited or both. Successful
 calls consume one exploratory pass. Use read_pass(n) to analyze full results, keyed by inputs,
 original and/or edited arrays of records (answer, finish_reason for generation). Cells and
-passes are shared across rounds. When ready, or out of passes, return the requested final JSON.
+passes are shared across rounds. The operator reviews your findings at the pass limit.
+Keep the cumulative note current, including the best draft's pass number and any regressions.
+When ready before the limit, return the requested final JSON.
 Both forward types accept "activations":{"layers":[3,7],"mlp":true,"start":0,"stop":8192}.
 Use actual zero-based block IDs, 1–16 blocks. Start with small matched batches. Each returned
 row has activations[str(block)] with last (block output at prompt end or final supplied
@@ -287,6 +295,35 @@ def draft_id(edits):
     return hashlib.sha256(json.dumps(operations, sort_keys=True).encode()).hexdigest()
 
 
+def saved_edits(root, entry):
+    """Read a tested draft without loading large activation arrays on the Pi."""
+    path = root / "passes" / f"{entry['pass_number']}.json"
+    # measure() writes the request fields first. The delimiter cannot occur
+    # inside a prompt because embedded quotes are escaped by json.dumps.
+    with path.open("rb") as source:
+        prefix = bytearray()
+        while chunk := source.read(128 * 1024):
+            prefix.extend(chunk)
+            start = prefix.find(b', "edits": ')
+            if start < 0:
+                continue
+            try:
+                edits, _ = json.JSONDecoder().raw_decode(
+                    prefix[start + len(b', "edits": '):].decode("ascii")
+                )
+            except json.JSONDecodeError:
+                continue
+            if isinstance(edits, list) and draft_id(edits) == entry["summary"]["draft_id"]:
+                return edits
+            break
+    raise ValueError(f"Cannot verify the saved draft from pass {entry['pass_number']}")
+
+
+def trial_targets(edits):
+    return [{k: e[k] for k in ("tensor", "op", "columns", "start", "count") if k in e}
+            for e in edits]
+
+
 class Study:
     def __init__(
         self, session, state, checkpoint, catalog, files, held_out, ui, worker
@@ -343,7 +380,7 @@ class Study:
         if self.pending():
             return "Resume the saved pass unless you need to correct its request."
         if self.log["passes"] >= self.limit:
-            return "Exploratory allowance used. Conclude from saved results or run matched controls."
+            return "Exploratory allowance used. The operator will review the saved findings."
         if self.log["draft"] and not self.paired_pass(self.log["draft"]):
             return "Generate paired original and draft answers on fresh cases and controls."
         completed = [e["summary"] for e in self.log["entries"] if "summary" in e]
@@ -373,6 +410,7 @@ class Study:
             cells_used=log["cells"],
             cell_limit=MAX_CELLS,
             notes=log["notes"],
+            last_pass_review=log["reviews"][-1] if log.get("reviews") else None,
             draft=compact(log["draft"]),
             recent=recent,
             observations=log["entries"][-3:],
@@ -512,7 +550,8 @@ class Study:
             self.results / f"{index}.json", json.dumps(result, allow_nan=False).encode()
         )
         self.log["passes"] = index
-        return dict(pass_number=index, summary=report, request_id=identity)
+        return dict(pass_number=index, summary=report, request_id=identity,
+                    trial_targets=trial_targets(spec["edits"]))
 
     def handle(self, response):
         purpose = response.get("purpose")
@@ -580,6 +619,9 @@ class Study:
         self.log["entries"].append(entry)
         save(self.path, self.log)
         if "pass_number" in entry:
+            if display := layers.tracker(self.ui):
+                for target in entry["trial_targets"]:
+                    display.record(target, notebook=True)
             (self.root / "pending.json").unlink(missing_ok=True)
             (self.root / "request.json").unlink(missing_ok=True)
             for path in self.root.glob("batch-*.json"):
