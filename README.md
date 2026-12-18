@@ -11,8 +11,8 @@ OpenSurgery is a Linux terminal workbench for investigating and editing open-wei
 Use Linux on x86-64 or ARM64, Python 3.11 or newer with `venv` and `pip`, Git, and an interactive terminal. For remote GPU work, also install the OpenSSH client with `ssh`, `scp` and `ssh-keygen`. You need repository access if GitHub prompts you to sign in.
 
 ```bash
-git clone --depth 1 --single-branch --branch main https://github.com/beau-warren/OpenSurgery-Workbench.git
-cd OpenSurgery-Workbench
+git clone --depth 1 --single-branch --branch main https://github.com/beau-warren/OpenSurgery.git
+cd OpenSurgery
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ./opensurgery.sh demo
@@ -270,6 +270,13 @@ When research finishes or you pause, **Terminate instance?** appears in red abov
 Keep the Pi powered, awake and online. Rebooting, logging out of the operating system, losing connectivity or provider delays can interrupt shutdown or increase charges. If interrupted, check the provider dashboard and use `/recover GPU` to request and confirm termination. Closing the terminal directly skips the keep-running option.
 
 ## Updates
+
+If you cloned the workbench before the repository was renamed, run these commands once from your existing installation on `main`. You can keep the same folder and desktop shortcut.
+
+```bash
+git remote set-url origin https://github.com/beau-warren/OpenSurgery.git
+git pull --ff-only origin main
+```
 
 Launch with `./opensurgery.sh` or the desktop shortcut. Before the interactive workbench loads, it checks GitHub and fast-forwards a clean `main` checkout. If GitHub is unavailable, it can start the previously installed release. Use `/updates` to check for a newer version and restart to install it. The offline demo skips the update check. Use `/update engine` for Open Interpreter upgrades.
 
