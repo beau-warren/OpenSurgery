@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="278" height="40" viewBox="0 0 278 40" role="img" aria-label="Chat with a patient">
+  <rect width="278" height="40" rx="3" fill="#fff"/>
+  <rect y="5" width="4" height="30" fill="#bc1731"/>
+  <text x="14" y="28" fill="#b3122c" font-family="DejaVu Sans, Arial, sans-serif" font-size="23" font-weight="700">Chat with a patient</text>
+</svg>

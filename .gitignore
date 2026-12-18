@@ -9,6 +9,14 @@
 !/assets/
 /assets/*
 !/assets/opensurgery.png
+!/assets/opensurgery-banner.webp
+!/assets/session-header.png
+!/assets/readme/
+/assets/readme/*
+!/assets/readme/*.svg
+!/docs/
+/docs/*
+!/docs/research.md
 !/examples/
 /examples/*
 !/examples/heldout.jsonl
