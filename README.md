@@ -120,7 +120,14 @@ Both **Single surgeon** and **Lead + sub-agent team** use the same research note
 
 Use `/surgeon mode` to select a model. The authors of [Experiment 8](https://github.com/RikiyaT/lm_understand-logs/tree/main/exp8_math) used `gpt-6-astra` at Max. OpenSurgery suggests Max when available for a new single-surgeon selection. To run Ultra alone, choose **Lead + sub-agent team** and set `/agent limit` to `0`. During a team session you can adjust this limit with **F4**.
 
-Existing team sessions keep their selected model, reasoning effort, agent cap and measurements. After updating, reopen the workbench and use `/resume surgery session`. For a GPU you kept running, choose **Reconnect to running GPU** and then **Continue research**. Check the **Research notebook** line for used passes and cells. Sessions created before notebooks were available start with zero exploratory passes used. Earlier matched experiments remain in the research history.
+### Resume a saved session
+
+Choose `/resume surgery session` and select the session. If the GPU is off and research is unfinished, the workbench asks two questions up front.
+
+1. **Continue research?** Choose **No** to open the saved session without starting work. If the session has reached the edit or comparison stage, the prompt says **Resume surgery?** instead.
+2. **Restart GPU instance now?** Choose **Yes** to review quotes and confirm a new rental. Once the GPU is running and the current checkpoint has finished uploading, the surgeon continues automatically. Weight edits still require approval. Choose **No** to let the surgeon work with saved evidence and local weights until a GPU is needed. The session then pauses without requesting a rental. Surgeon API charges may still apply.
+
+For a GPU you kept running, choose **Reconnect to running GPU** and then **Continue research**. Existing sessions keep their selected model, reasoning effort, agent cap and measurements. Check the **Research notebook** line for used passes and cells. Sessions created before notebooks were available start with zero exploratory passes used. Earlier matched experiments remain in the research history.
 
 ### Choosing a research pass cap
 

@@ -34,6 +34,10 @@ LEAD = "Lead + sub-agent team"
 COMPARE = "Compare original and edited"
 
 
+class GPURequired(Exception):
+    """Saved evidence has taken this GPU-free resume as far as it can go."""
+
+
 class Workbench:
     def __init__(self, ui):
         self.ui = ui
@@ -43,6 +47,7 @@ class Workbench:
         self.download = None
         self.upload_percent = None
         self.rental_stack = None
+        self.allow_launch = True
         self.rental_control = None
         self.worker = None
         self.staged = False
@@ -158,17 +163,24 @@ class Workbench:
         return cloud.Remote(instance, session, identity, on_upload=self.update_upload)
 
     @contextmanager
-    def rental_scope(self, state, *, reconnect=False):
-        """One lazy rental for all stages of a command, including operator decisions."""
+    def rental_scope(self, state, *, reconnect=False, allow_launch=True):
+        """Share one rental and launch decision across all stages of a command."""
         if self.rental_stack is not None:
             yield
             return
         try:
             with ExitStack() as stack:
                 self.rental_stack = stack
+                self.allow_launch = allow_launch
                 reason = None
                 try:
                     yield
+                except GPURequired:
+                    self.ui.say(
+                        "Research paused · the next step needs a GPU. Progress is saved. "
+                        "Use /resume surgery session when you're ready to restart it.",
+                        style="class:pause",
+                    )
                 except InputCancelled:
                     if not self.worker or self.ui.rental_ending:
                         raise
@@ -181,6 +193,7 @@ class Workbench:
                     self.review_shutdown(state, reason, confirm=not reconnect or bool(reason))
         finally:
             self.rental_stack = None
+            self.allow_launch = True
             self.rental_control = None
             self.ui.rental_active = False
             self.worker = None
@@ -342,6 +355,8 @@ class Workbench:
                 return None
             self.ui.say("Continuing on the running GPU with the staged checkpoint.")
             return self.worker
+        if not self.allow_launch:
+            raise GPURequired
         approved = self.approve_rental(state, mode, minutes)
         if not approved or self.ui.paused.is_set():
             return None
@@ -965,10 +980,11 @@ class Workbench:
                         display.reset()
             self.ui.say(f"Deleted {name} locally. Model caches removed · {cache_note}")
 
-    def select_session(self):
-        self.session = self.pick_session()
+    def select_session(self, session=None, *, show_history=True):
+        self.session = session or self.pick_session()
         layers.bind(self.ui, self.session, self.state())
-        self.history()
+        if show_history:
+            self.history()
 
     def history(self):
         state = self.state()
@@ -1014,14 +1030,35 @@ class Workbench:
             self.ui.say(f"{edit['tensor']} · {edit['op']} · {edit['count']} weights at {weights.location(edit)}")
 
     def resume(self):
-        self.select_session()
-        s = self.state()
+        session = self.pick_session()
+        s = read(session / "session.json")
+        if not s.get("lease") and s["status"] in (
+            "Paused", "Editing", "Comparing", "Planned", "New", "Needs evidence"
+        ):
+            self.ui.say(
+                f"{s['name']} · {s['status']} · GPU off. Choose No to open the saved session "
+                "without starting work."
+            )
+            research = not s.get("plan") or s["status"] == "Needs evidence"
+            question = "Continue research?" if research else "Resume surgery?"
+            if self.pick(question, ["Yes", "No"]) == "No":
+                self.select_session(session)
+                self.ui.say("Session loaded. Work remains paused. Use /resume surgery session to continue.")
+                return
+            self.ui.say(
+                "Yes opens quotes for a new rental. You'll confirm launch and any edits separately. "
+                "No keeps the GPU off and lets the surgeon work until a GPU is needed."
+            )
+            restart = self.pick("Restart GPU instance now?", ["Yes", "No"]) == "Yes"
+            self.select_session(session, show_history=False)
+            self.run_surgery(restart_gpu=restart)
+            return
+
+        self.select_session(session)
         if standby.marker(s.get("lease")):
             self.resume_gpu(s)
         elif s.get("lease"):
             self.ui.say("This session has a recorded rental. Use /recover GPU to confirm termination.")
-        elif s["status"] in ("Paused", "Editing", "Comparing", "Planned", "New", "Needs evidence"):
-            self.run_surgery()
         else:
             self.ui.say(
                 "Session loaded. Use /compare patients, /chat with patient, /evaluate patient or /report."
@@ -1542,7 +1579,8 @@ class Workbench:
                     return
                 self.discuss_findings(state)
 
-    def run_surgery(self, *, investigation_only=False):
+    def run_surgery(self, *, investigation_only=False, restart_gpu=None):
+        """A resume can request a GPU up front or keep it off. Other runs rent on demand."""
         with self.locked_state() as state:
             if state["lease"]:
                 raise ValueError("Recover the existing rental first")
@@ -1557,8 +1595,13 @@ class Workbench:
             token = credentials()["HF_TOKEN"]
             before = len(state["steps"])
             completed = False
-            with self.rental_scope(state):
-                if automatic and (not state.get("plan") or state["status"] == "Needs evidence"):
+            with self.rental_scope(state, allow_launch=restart_gpu is not False):
+                if restart_gpu is False:
+                    self.ui.say(
+                        "GPU off · the surgeon can review saved results and inspect local weights. "
+                        "Surgeon requests may still use your subscription or incur API charges."
+                    )
+                elif automatic and (not state.get("plan") or state["status"] == "Needs evidence"):
                     self.ui.say(
                         "Automatic research · the surgeon can interview, inspect weights, mask activations "
                         "and test reversible weight changes in GPU memory across multiple rounds.\n"
@@ -1568,7 +1611,7 @@ class Workbench:
                 if not state.get("plan"):
                     self.ui.say(
                         "Checking local model files and downloading any missing weights for inspection. "
-                        "You'll choose a GPU after planning. No rental is active."
+                        "No rental is active."
                     )
                     workflow.prepare_inputs(
                         self.session, state, token, self.choose_planning_split,
@@ -1579,6 +1622,15 @@ class Workbench:
                     save(self.session / "session.json", state)
                 else:
                     hub.restore(state, token, on_download=self.update_download)
+                if restart_gpu:
+                    self.ui.say(
+                        "The initial estimate includes startup, model upload and one comparison. "
+                        "Work will resume automatically after the upload."
+                    )
+                    worker = self.staged_worker(state, "investigation", investigation.MINUTES_PER_COMPARISON)
+                    if worker is None or self.ui.paused.is_set():
+                        return
+                    self.ui.say("GPU running · model upload complete. Resuming from the saved checkpoint.")
                 completed = self.continue_session(state, automatic=automatic)
             if (
                 (completed or (automatic and len(state["steps"]) > before))
