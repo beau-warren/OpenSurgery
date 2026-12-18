@@ -16,6 +16,7 @@ def packet(book, context):
         passes.append(
             dict(
                 number=entry["pass_number"],
+                control=entry.get("control", False),
                 purpose=investigation.excerpt(entry["purpose"], 230),
                 **{
                     k: info[k]
@@ -68,6 +69,12 @@ def briefing(engine, book, context):
     if reviews and reviews[-1]["passes"] == book.log["passes"]:
         return reviews[-1]
     fields = ("findings", "risks", "recommendation")
+
+    def check(reply):
+        report = {k: investigation.text_field(reply, k) for k in fields}
+        book.update_candidates(reply)
+        return report
+
     report = investigation.checked_reply(
         engine,
         "The operator's exploratory pass cap has been reached. Give a short, plain-English "
@@ -75,9 +82,11 @@ def briefing(engine, book, context):
         "numbers, measured gains, negative results, risks and uncertainty. Distinguish changed "
         "answers from improved answers. The last pass may be ungraded. Identify the strongest "
         "candidate or explain why none is convincing. Explain what another pass could resolve. "
-        'Return {"findings":"...", "risks":"...", "recommendation":"..."}. No tools or edits.',
+        'Return {"findings":"...", "risks":"...", "recommendation":"...", "candidate_passes":[]}. '
+        "For the header, list up to three promising paired generation pass numbers in order, "
+        "excluding controls. Use [] if none. No tools or edits.",
         packet(book, context),
-        lambda reply: {k: investigation.text_field(reply, k) for k in fields},
+        check,
         ui=book.ui,
         stage="pass review",
     )
@@ -92,13 +101,7 @@ def final_candidate(engine, book, context):
     data = packet(book, context)
     options = {}
     for entry in book.log["entries"]:
-        info = entry.get("summary", {})
-        if (
-            info.get("draft_id")
-            and info["type"] == "generate"
-            and info["model"] == "both"
-            and info.get("changed_weights", 0) > 0
-        ):
+        if study.paired_trial(entry):
             options[entry["pass_number"]] = entry
 
     instruction = (

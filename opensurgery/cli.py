@@ -1513,6 +1513,8 @@ class Workbench:
                     )
                     save(path, rounds)
             if check is not None:
+                if display := layers.tracker(self.ui):
+                    display.review_plan(check["candidate"], "Validating")
                 if self.ui.paused.is_set():
                     return
                 if "pairs" not in check:
@@ -1552,6 +1554,8 @@ class Workbench:
                     conclusion.complete_round(current)
             proposal["investigation_round"] = next(i for i, r in enumerate(rounds, 1) if r is current)
             workflow.save_plan(self.session, state, proposal)
+            if display := layers.tracker(self.ui):
+                display.decision(proposal, check)
             current.update(status="reviewed", assessment=proposal, reviewer=state["surgeon"])
             save(path, rounds)
             workflow.audit_report(self.session, state)
@@ -1693,6 +1697,8 @@ class Workbench:
             dict(goal=state["goal"], plan=state["plan"], after_steps=len(state["steps"]))
         )
         workflow.save_plan(self.session, state, dict(state["plan"], edits=[]))
+        if display := layers.tracker(self.ui):
+            display.review_plan({})
 
     def consult(self, state, baseline, *, automatic=False):
         while not self.ui.paused.is_set():
@@ -1796,6 +1802,9 @@ class Workbench:
                     )
                 )
                 workflow.save_plan(self.session, state, dict(plan, edits=[]))
+                if display := layers.tracker(self.ui):
+                    display.exclude(remaining)
+                    display.review_plan({})
                 workflow.audit_report(self.session, state)
                 self.ui.say(
                     "Remaining edits rejected. Use /investigate or /chat with surgeon to continue."
@@ -1915,6 +1924,7 @@ class Workbench:
             == "Adopt revised plan"
         ):
             workflow.save_plan(self.session, state, proposal, revised_goal=direction)
+            layers.bind(self.ui, self.session, state)
             workflow.audit_report(self.session, state)
             if self.worker:
                 baseline = workflow.matching_baseline(
@@ -2157,6 +2167,8 @@ class Workbench:
                     dict(goal=state["goal"], plan=state["plan"], after_steps=len(state["steps"]))
                 )
                 workflow.save_plan(self.session, state, proposal)
+                if display := layers.tracker(self.ui):
+                    display.review_plan(proposal)
                 return True
         return False
 

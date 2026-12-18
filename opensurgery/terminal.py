@@ -204,23 +204,26 @@ class LayerPanel(FormattedTextControl):
         size = ui.app.output.get_size()
         width = size.columns
         body = ui.layers.details(width)
-        height = max(1, size.rows - 5)
-        if self.offset is None:
-            # Open at the first active row. Subsequent updates preserve manual scrolling.
-            first = next((i for i, (style, _) in enumerate(body)
-                          if style in (layers.GREEN, layers.YELLOW)), 0)
-            self.offset = max(0, first - height // 3)
-        self.offset = min(self.offset, max(0, len(body) - height))
+        candidates = ui.layers.candidate_details(width)
         heading = (" ID   State  Scan  Test Trials Saved Last   Tested components"
                    if width >= 40 else " ID   State    Tested")
+        if candidates:
+            body = [*candidates, ("class:layer-band", heading.ljust(width)), *body]
+        height = max(1, size.rows - 5)
+        if self.offset is None:
+            # Show the shortlist first, otherwise open at the active layer.
+            first = next((i for i, (style, _) in enumerate(body)
+                          if style in (layers.GREEN, layers.YELLOW)), 0)
+            self.offset = 0 if candidates else max(0, first - height // 3)
+        self.offset = min(self.offset, max(0, len(body) - height))
         title = f" Layer activity  ·  {len(ui.layers.numbers)} layers"
         top = [(layers.WHITE, title[:width])]
         if key := layers.legend(width - len(title) - 3):
             top.extend([("", "   "), *key])
         lines = [
-            (layers.DIM, " N neuron   H head   C column"),
+            (layers.DIM, " P pass   L layer   N neuron   H head   C column"),
             (layers.DIM, " Test includes group and notebook trials. Last shows the latest matched round."),
-            ("class:layer-band", heading.ljust(width)),
+            ("class:layer-band", (" Weight experiments" if candidates else heading).ljust(width)),
             *body[self.offset:self.offset+height],
         ]
         lines += [("", "")] * max(0, size.rows - 2 - len(lines))

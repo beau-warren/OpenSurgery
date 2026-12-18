@@ -15,6 +15,7 @@ GREEN = "#68ef96 bold"
 YELLOW = "#ffcd54 bold"
 CYAN = "#61dbff bold"
 DIM = "#a1adb9 nobold"
+VIOLET = "#c6abff bold"
 LEGEND = ((WHITE, "Idle"), (GREEN, "Active"), (YELLOW, "Trial"), (CYAN, "Saved"))
 
 
@@ -66,6 +67,12 @@ class Activity:
     owners: dict = field(default_factory=lambda: defaultdict(set))
 
 
+@dataclass(frozen=True)
+class Candidate:
+    label: str
+    details: str
+
+
 class LayerMap:
     def __init__(self, redraw):
         self.redraw = redraw
@@ -78,6 +85,7 @@ class LayerMap:
             self.shapes = {}
             self.widths = {}
             self.active = {}
+            self.clear_candidates()
             self.round = 0
             self.saved_count = 0
             for name, entry in (catalog or {}).items():
@@ -102,6 +110,102 @@ class LayerMap:
                         if "reused_from" not in test:
                             self.record(test.get("experiment"))
             self.saved(steps)
+
+    def clear_candidates(self):
+        self.trials = {}
+        self.excluded = set()
+        self.picks = []
+        self.review = None
+
+    def candidate(self, targets, number=None, evidence=""):
+        groups = defaultdict(set)
+        for spec in targets:
+            block, indices = self.locate(spec)
+            if block is not None:
+                groups[block].update(indices)
+        if not groups:
+            return None
+        prefix = f"P{number} " if number else ""
+        first = min(groups)
+        indices = groups[first]
+        label = prefix + f"L{first}"
+        if len(indices) == 1:
+            label += " " + units(indices)
+        elif indices:
+            kinds = {kind for kind, _ in indices}
+            label += f" {len(indices)}" + (next(iter(kinds)) if len(kinds) == 1 else " units")
+        if len(groups) > 1:
+            label += f" +{len(groups)-1}L"
+        details = " · ".join(f"L{n} {units(groups[n])}".rstrip() for n in sorted(groups))
+        return Candidate(label, prefix + details + (" · " + evidence if evidence else ""))
+
+    def trial(self, entry, targets):
+        """Cache coordinates and evidence only. Never read pass files during redraw."""
+        info = entry["summary"]
+        evidence = f"{info.get('changed_replies', 0)}/{info['n']} replies changed"
+        if "wins" in info:
+            evidence += f" · exact matches +{info['wins']} / −{info['regressions']}"
+        evidence += f" · {info['changed_weights']:,} weights changed"
+        with self.lock:
+            number = entry["pass_number"]
+            item = self.candidate(targets, number, evidence)
+            if item:
+                self.trials[number] = (info["draft_id"], item, entry.get("control", False))
+
+    def rank(self, numbers):
+        with self.lock:
+            self.picks = numbers
+            self.redraw()
+
+    def review_plan(self, plan, title="Proposed", evidence=""):
+        with self.lock:
+            item = self.candidate(plan.get("edits", []), plan.get("source_pass"), evidence)
+            self.review = (title, [item]) if item else None
+            self.redraw()
+
+    def exclude(self, edits):
+        from .study import draft_id
+
+        with self.lock:
+            self.excluded.add(draft_id([{k: v for k, v in edit.items() if k != "expected_projection"}
+                                        for edit in edits]))
+
+    def decision(self, plan, check=None):
+        title, evidence = "Proposed", ""
+        if check:
+            evidence = check.get("summary", "")
+            if check.get("passed") and plan.get("edits"):
+                title = "Validation passed"
+            else:
+                self.exclude(check["candidate"]["edits"])
+                title = "Below threshold"
+        self.review_plan(plan, title, evidence)
+
+    def candidates(self):
+        if self.review:
+            return self.review
+        picks = [self.trials[n][1] for n in self.picks
+                 if n in self.trials and self.trials[n][0] not in self.excluded]
+        if picks:
+            return "Top candidates", picks
+        if self.trials:
+            key, item, control = next(reversed(self.trials.values()))
+            if key not in self.excluded:
+                return ("Last control" if control else "Unranked trial"), [item]
+        return "", []
+
+    def candidate_line(self, width):
+        title, items = self.candidates()
+        if not items:
+            return []
+        for count in range(len(items), 0, -1):
+            labels = "   ".join(item.label for item in items[:count])
+            more = f"  +{len(items)-count}" if count < len(items) else ""
+            text = f" {title}   {labels}{more}"
+            if len(text) <= width:
+                hint = "   F5" if len(text) + 5 <= width else ""
+                return [(VIOLET, f"\n {title}   "), (WHITE, labels), (DIM, more + hint)]
+        return [(VIOLET, "\n " + title[:width-6]), (DIM, " · F5")]
 
     def locate(self, spec):
         """Return only known coordinates. A weight offset is not a neuron index."""
@@ -171,6 +275,8 @@ class LayerMap:
 
     def saved(self, steps):
         with self.lock:
+            if len(steps) != self.saved_count:
+                self.clear_candidates()
             for step in steps[self.saved_count :]:
                 if not step.get("audit", {}).get("file_sha256"):
                     continue
@@ -301,7 +407,24 @@ class LayerMap:
                 else:
                     for i, (style, label) in enumerate(LEGEND):
                         output.append((style, ("\n" if i == 2 else "") + " " + label))
+            if height >= 18:
+                output.extend(self.candidate_line(width))
             return output
+
+    def candidate_details(self, width):
+        with self.lock:
+            lines = []
+            title, items = self.candidates()
+            if items:
+                if title == "Top candidates":
+                    title += " · surgeon ranking, pending validation"
+                for line in wrap(title, max(1, width - 1)):
+                    lines.append((VIOLET, " " + line))
+                for i, item in enumerate(items, 1):
+                    prefix = f" {i}. " if len(items) > 1 else "   "
+                    for line in wrap(prefix + item.details, max(8, width - 1), subsequent_indent="    "):
+                        lines.append((WHITE, line))
+            return lines
 
     def details(self, width):
         with self.lock:
@@ -360,15 +483,33 @@ def tracker(ui):
 
 def bind(ui, session, state, catalog=None, rounds=None):
     if display := tracker(ui):
-        from . import study
+        from . import study, workflow
 
+        if rounds is None:
+            rounds = read(session / "investigations.json", [])
         display.reset(
             read(session / "inventory.json", {}) if catalog is None else catalog,
-            read(session / "investigations.json", []) if rounds is None else rounds,
+            rounds,
             state.get("steps", []),
         )
+        checkpoint = workflow.checkpoint_identity(state)
+
+        def matches(record):
+            return record.get("goal") == state.get("goal") and record.get("checkpoint") == checkpoint
+
+        for rejection in state.get("rejected_plans", []):
+            if matches(rejection):
+                display.exclude(rejection["edits"])
+        latest = None
+        for record in rounds:
+            if matches(record) and (check := record.get("validation")):
+                if check.get("passed") is False:
+                    display.exclude(check["candidate"]["edits"])
+                latest = record
         for path in study.journal_paths(session):
-            for entry in read(path)["entries"]:
+            log = read(path)
+            current = matches(log)
+            for entry in log["entries"]:
                 if not entry.get("summary", {}).get("draft_id"):
                     continue
                 targets = entry.get("trial_targets")
@@ -379,6 +520,18 @@ def bind(ui, session, state, catalog=None, rounds=None):
                         continue
                 for target in targets:
                     display.record(target, notebook=True)
+                if current and study.paired_trial(entry):
+                    display.trial(entry, targets)
+            if current:
+                display.rank(study.candidate_passes(log, log.get("candidate_passes")))
+        plan = state.get("plan") or {}
+        remaining = plan.get("edits", [])[len(state.get("steps", [])):]
+        if remaining:
+            number = plan.get("investigation_round")
+            record = rounds[number-1] if type(number) is int and 0 < number <= len(rounds) else {}
+            display.decision(dict(plan, edits=remaining), record.get("validation"))
+        elif latest and latest.get("status") != "reviewed":
+            display.review_plan(latest["validation"]["candidate"], "Validating")
 
 
 @contextmanager

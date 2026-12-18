@@ -59,6 +59,11 @@ calls consume one exploratory pass. Use read_pass(n) to analyze full results, ke
 original and/or edited arrays of records (answer, finish_reason for generation). Cells and
 passes are shared across rounds. The operator reviews your findings at the pass limit.
 Keep the cumulative note current, including the best draft's pass number and any regressions.
+On notebook actions include "candidate_passes":[7,4] at the top level to keep the operator's
+shortlist current. Rank up to three previously completed generate/both drafts by evidence of
+benefit for this goal, strongest first. Remove disproven leads and use [] if none merit further
+study. A changed answer alone is not evidence of improvement. Exclude negative controls and
+mark their forward requests with "control":true alongside "purpose". This list is display only.
 When ready before the limit, return the requested final JSON.
 Both forward types accept "activations":{"layers":[3,7],"mlp":true,"start":0,"stop":8192}.
 Use actual zero-based block IDs, 1–16 blocks. Start with small matched batches. Each returned
@@ -324,6 +329,26 @@ def trial_targets(edits):
             for e in edits]
 
 
+def paired_trial(entry):
+    info = entry.get("summary", {})
+    return (info.get("type") == "generate" and info.get("model") == "both"
+            and bool(info.get("draft_id")) and info.get("changed_weights", 0) > 0)
+
+
+def candidate_passes(log, requested):
+    """Resolve the lead's display choices against measured drafts in this study."""
+    trials = {e["pass_number"]: e for e in log["entries"] if paired_trial(e)}
+    controls = {e["summary"]["draft_id"] for e in trials.values() if e.get("control")}
+    chosen = {}
+    for number in requested[:3] if isinstance(requested, list) else ():
+        if type(number) is not int or number not in trials:
+            continue
+        info = trials[number]["summary"]
+        if info["draft_id"] not in controls and info.get("changed_replies", 0) > 0:
+            chosen.setdefault(info["draft_id"], number)
+    return list(chosen.values())
+
+
 class Study:
     def __init__(
         self, session, state, checkpoint, catalog, files, held_out, ui, worker
@@ -370,11 +395,15 @@ class Study:
     def paired_pass(self, edits):
         identity = draft_id(edits)
         for entry in reversed(self.log["entries"]):
-            info = entry.get("summary", {})
-            if (info.get("type") == "generate" and info.get("model") == "both"
-                    and info.get("draft_id") == identity and info.get("changed_weights", 0) > 0):
+            if paired_trial(entry) and entry["summary"]["draft_id"] == identity:
                 return entry["pass_number"]
         return None
+
+    def update_candidates(self, response):
+        if isinstance(response.get("candidate_passes"), list):
+            self.log["candidate_passes"] = candidate_passes(self.log, response["candidate_passes"])
+            if display := layers.tracker(self.ui):
+                display.rank(self.log["candidate_passes"])
 
     def next_action(self):
         if self.pending():
@@ -404,6 +433,7 @@ class Study:
             )
         return dict(
             next_action=self.next_action(),
+            candidate_passes=log.get("candidate_passes", []),
             paired_draft_pass=self.paired_pass(log["draft"]) if log["draft"] else None,
             passes_used=log["passes"],
             pass_limit=self.limit,
@@ -472,7 +502,7 @@ class Study:
         self.log["draft"] = draft
         return dict(python=source, result=reply["output"][:6000])
 
-    def measure(self, spec, purpose):
+    def measure(self, spec, purpose, *, control=False):
         n = len(spec["inputs"])
         tokens = spec.get("max_tokens", 0)
         paired = spec["model"] == "both"
@@ -490,6 +520,7 @@ class Study:
                 chunks=[],
                 total=n,
                 purpose=purpose,
+                control=control,
             )
             save(self.root / "request.json", spec)
             save(pending, partial)
@@ -551,6 +582,7 @@ class Study:
         )
         self.log["passes"] = index
         return dict(pass_number=index, summary=report, request_id=identity,
+                    control=partial.get("control", False) or control,
                     trial_targets=trial_targets(spec["edits"]))
 
     def handle(self, response):
@@ -566,6 +598,7 @@ class Study:
             raise ValueError("Keep cumulative notes under 4000 characters")
         if self.ui.paused.is_set():
             raise InputCancelled("Research paused")
+        self.update_candidates(response)
         entry = dict(action=action, purpose=purpose)
         self.ui.say(f"Research notebook · {action} · {purpose}", style=SURGEON)
         try:
@@ -608,7 +641,7 @@ class Study:
                     set(self.log["seen"]).union(map(normalize, spec["inputs"]))
                 )
                 save(self.path, self.log)
-                entry.update(self.measure(spec, purpose))
+                entry.update(self.measure(spec, purpose, control=response.get("control") is True))
         except InputCancelled:
             raise
         except ValueError as error:
@@ -617,11 +650,16 @@ class Study:
             self.ui.say("Notebook · " + entry["error"])
         self.log["notes"] = note
         self.log["entries"].append(entry)
+        if entry.get("control"):
+            self.log["candidate_passes"] = candidate_passes(self.log, self.log.get("candidate_passes"))
         save(self.path, self.log)
         if "pass_number" in entry:
             if display := layers.tracker(self.ui):
                 for target in entry["trial_targets"]:
                     display.record(target, notebook=True)
+                if paired_trial(entry):
+                    display.trial(entry, entry["trial_targets"])
+                    display.rank(self.log.get("candidate_passes", []))
             (self.root / "pending.json").unlink(missing_ok=True)
             (self.root / "request.json").unlink(missing_ok=True)
             for path in self.root.glob("batch-*.json"):
