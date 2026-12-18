@@ -1,6 +1,6 @@
 ![OpenSurgery — a surgical scalpel cuts into a processor](assets/opensurgery-banner.webp)
 
-Created by [**@beau-warren**](https://github.com/beau-warren) · [Cite OpenSurgery](CITATION.cff)
+Created by [@beau-warren](https://github.com/beau-warren) · [Cite OpenSurgery](CITATION.cff)
 
 **OpenSurgery** is a terminal workbench for studying how an LLM’s weights affect its answers. A **surgeon** model investigates an open-weight **patient** model. You decide which edits to save.
 

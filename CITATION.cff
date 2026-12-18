@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use OpenSurgery in your research, please cite the software using this information."
+message: "Please cite OpenSurgery if you use it in your research."
 type: software
 title: OpenSurgery
 authors:
