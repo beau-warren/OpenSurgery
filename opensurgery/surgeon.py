@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Open Interpreter inference with typed outputs. Browser handoff supports personal subscriptions."""
 
 import asyncio

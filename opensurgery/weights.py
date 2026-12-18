@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Safetensors inspection and fixed-size, auditable edits. Also runs on the GPU worker."""
 
 import hashlib

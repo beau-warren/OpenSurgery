@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Keep the shutdown deadline on the Pi when the operator exits a paused session."""
 
 import os

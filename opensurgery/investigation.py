@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Automatic and operator-reviewed diagnostic rounds on a fixed checkpoint."""
 
 import json

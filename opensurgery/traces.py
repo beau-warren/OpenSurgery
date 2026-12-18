@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Bounded multi-layer summaries shared by the controller, worker and CPU notebook."""
 
 import base64

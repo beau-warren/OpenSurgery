@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Rental quotes, durable lease identity and the SSH transport on dedicated instances."""
 
 import contextlib

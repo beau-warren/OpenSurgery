@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Operator decisions at the end of an exploratory pass allowance."""
 
 from . import investigation, study, validation, weights

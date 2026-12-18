@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """One private Open Interpreter stdio server per Ultra request.
 
 The exec JSON stream omits subAgentActivity on some models. The server emits

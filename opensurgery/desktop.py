@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Install the workbench's per-user Linux desktop launcher on request."""
 
 import fcntl

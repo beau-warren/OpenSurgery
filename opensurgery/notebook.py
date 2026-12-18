@@ -1,6 +1,3 @@
-# Copyright 2026 @beau-warren
-# SPDX-License-Identifier: Apache-2.0
-
 """Start a persistent, network-isolated CPU notebook or fall back to the numerical interpreter."""
 
 import json
