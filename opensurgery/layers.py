@@ -16,6 +16,7 @@ YELLOW = "#ffcd54 bold"
 CYAN = "#61dbff bold"
 DIM = "#a1adb9 nobold"
 VIOLET = "#c6abff bold"
+TOP_CANDIDATES = "Top Candidates"
 LEGEND = ((WHITE, "Idle"), (GREEN, "Active"), (YELLOW, "Trial"), (CYAN, "Saved"))
 
 
@@ -141,6 +142,8 @@ class LayerMap:
 
     def trial(self, entry, targets):
         """Cache coordinates and evidence only. Never read pass files during redraw."""
+        if entry.get("control"):
+            return
         info = entry["summary"]
         evidence = f"{info.get('changed_replies', 0)}/{info['n']} replies changed"
         if "wins" in info:
@@ -150,7 +153,7 @@ class LayerMap:
             number = entry["pass_number"]
             item = self.candidate(targets, number, evidence)
             if item:
-                self.trials[number] = (info["draft_id"], item, entry.get("control", False))
+                self.trials[number] = (info["draft_id"], item)
 
     def rank(self, numbers):
         with self.lock:
@@ -186,18 +189,13 @@ class LayerMap:
             return self.review
         picks = [self.trials[n][1] for n in self.picks
                  if n in self.trials and self.trials[n][0] not in self.excluded]
-        if picks:
-            return "Top candidates", picks
-        if self.trials:
-            key, item, control = next(reversed(self.trials.values()))
-            if key not in self.excluded:
-                return ("Last control" if control else "Unranked trial"), [item]
-        return "", []
+        return TOP_CANDIDATES, picks
 
     def candidate_line(self, width):
         title, items = self.candidates()
         if not items:
-            return []
+            gap = "   " if width >= 22 else " "
+            return [(VIOLET, f" {title}{gap}"), (WHITE, "None")]
         for count in range(len(items), 0, -1):
             labels = "   ".join(item.label for item in items[:count])
             more = f"  +{len(items)-count}" if count < len(items) else ""
@@ -332,8 +330,8 @@ class LayerMap:
             beside = self.legend_beside(width)
             room = width - 12 if beside else width
             rows = self._diagram(room, height)
-            if height >= 18 and (line := self.candidate_line(room)):
-                rows.append(line)
+            if height >= 18:
+                rows.append(self.candidate_line(room))
             if passes is not None:
                 used, cap = passes
                 count = f"{used}/{cap}" if used is not None else str(cap)
@@ -434,7 +432,7 @@ class LayerMap:
             lines = []
             title, items = self.candidates()
             if items:
-                if title == "Top candidates":
+                if title == TOP_CANDIDATES:
                     title += " · surgeon ranking, pending validation"
                 for line in wrap(title, max(1, width - 1)):
                     lines.append((VIOLET, " " + line))
