@@ -133,8 +133,10 @@ def header_logo():
     columns = get_app().output.get_size().columns
     for width, logo in LOGOS:
         if width <= columns:
-            return logo
-    return [("", " OPENSURGERY"[:columns])]
+            break
+    else:
+        logo = [("", " OPENSURGERY"[:columns])]
+    return [("", "\n"), *logo, ("", "\n")]
 
 
 class InputCancelled(ValueError):
@@ -747,8 +749,9 @@ class Terminal:
     def show_logo(self):
         size = self.app.output.get_size()
         if not self.show_layers():
-            return size.rows >= 20 if self.menu.title else not self.layers.numbers
-        minimum = 26 if self.menu.title else 22
+            return size.rows >= 22 if self.menu.title else not self.layers.numbers
+        # Leave space for the padded title, the transcript and any open choices.
+        minimum = 28 if self.menu.options else 24
         if not self.layers.legend_beside(size.columns):
             minimum += 4
         return size.rows >= minimum
