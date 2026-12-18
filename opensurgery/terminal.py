@@ -37,12 +37,19 @@ ACTIVITY = "class:activity"
 SURGEON = "class:surgeon"
 PATIENT = "class:patient"
 COMPARISON = "class:comparison"
-LOGO = r"""
-  ___  ____  _____ _   _ ____  _   _ ____   ____ _____ ______   __
- / _ \|  _ \| ____| \ | / ___|| | | |  _ \ / ___| ____|  _ \ \ / /
-| | | | |_) |  _| |  \| \___ \| | | | |_) | |  _|  _| | |_) \ V /
-| |_| |  __/| |___| |\  |___) | |_| |  _ <| |_| | |___|  _ < | |
- \___/|_|   |_____|_| \_|____/ \___/|_| \_\\____|_____|_| \_\|_|
+LOGO = """
+ ▄████▄ █████▄ ██████ ██▄  ██ ▄█████ ██  ██ █████▄ ▄██████ ██████ █████▄ ██  ██
+ ██  ██ ██  ██ ██     ███▄ ██ ██     ██  ██ ██  ██ ██      ██     ██  ██ ██  ██
+ ██  ██ █████▀ █████  ██▀█▄██ ▀████▄ ██  ██ █████▀ ██ ▄███ █████  █████▀ ▀████▀
+ ██  ██ ██     ██     ██ ▀███     ██ ██  ██ ██ ▀█▄ ██   ██ ██     ██ ▀█▄   ██
+ ▀████▀ ██     ██████ ██  ▀██ █████▀ ▀████▀ ██  ██ ▀█████▀ ██████ ██  ██   ██
+""".strip("\n")
+COMPACT_LOGO = """
+ ▄██▄ ███▄ ████ █▄  █ ▄███ █  █ ███▄ ▄████ ████ ███▄ █   █
+ █  █ █  █ █    ██▄ █ █    █  █ █  █ █     █    █  █ █▄ ▄█
+ █  █ ███▀ ███  █▀█▄█ ▀██▄ █  █ ███▀ █ ▄██ ███  ███▀  ▀█▀
+ █  █ █    █    █ ▀██    █ █  █ █ █▄ █   █ █    █ █▄   █
+ ▀██▀ █    ████ █  ▀█ ███▀ ▀██▀ █  █ ▀███▀ ████ █  █   █
 """.strip("\n")
 BLURB = f"OpenSurgery {__version__} · A mechanistic interpretability workbench for open-weight models."
 GPU_DOTS = {
@@ -74,34 +81,37 @@ MENU = [
 ]
 
 
-def status_rows(patient, surgeon, gpu, mode, percent, *, downloading=False):
-    """Keep Surgeon and Mode together, including when the header has to stack."""
-    columns = get_app().output.get_size().columns
-    patient_row = [("", f" Patient  {patient}")]
-    gpu_row = [("", " GPU  "), GPU_DOTS.get(gpu, ("", "")), ("", gpu)]
-    surgeon_text = f"Surgeon  {surgeon}"
-    mode_text = f"Mode  {mode}"
+def status_rows(patient, surgeon, gpu, mode, percent, *, downloading=False, agents=None):
+    """Keep the session fields in one left-aligned stack at every width."""
+    def field(label, value, marker=None):
+        row = [(layers.PINK, f" {label:<7}  ")]
+        if marker:
+            row.append(marker)
+        row.append((layers.WHITE, value))
+        return row
+
+    patient_row = field("Patient", patient)
     if percent is not None:
+        columns = get_app().output.get_size().columns
         direction = "DOWNLOADING" if downloading else "UPLOADING"
         filled = percent * 8 // 100
         bar = f"{direction} {percent}% [{'|' * filled:<8}]"
-        # Reserve the full width so the column stays put as the percentage grows.
+        # Reserve the full width so the bar doesn't jump rows at 100%.
         bar = bar.ljust(len(direction) + len(" 100% [||||||||]"))
         gap = "  " if fragment_list_width(patient_row) + 2 + len(bar) <= columns else "\n "
         patient_row.extend([("", gap), ("ansibrightgreen", bar)])
 
-    top, bottom = fragment_list_width(patient_row), fragment_list_width(gpu_row)
-    column = max(top, bottom) + 4
-    if column + max(get_cwidth(surgeon_text), get_cwidth(mode_text)) > columns:
-        return [*patient_row, ("", "\n"), *gpu_row, ("", f"\n {surgeon_text}\n {mode_text}")]
-    return [
-        *patient_row, ("", " " * (column - top) + surgeon_text + "\n"),
-        *gpu_row, ("", " " * (column - bottom) + mode_text),
-    ]
+    rows = field("Surgeon", surgeon)
+    rows.extend([("", "\n"), *field("Mode", mode)])
+    rows.extend([("", "\n"), *patient_row])
+    rows.extend([("", "\n"), *field("GPU", gpu, GPU_DOTS.get(gpu))])
+    if agents is not None:
+        rows.extend([("", "\n"), *field("Agents", agents)])
+    return rows
 
 
-def shadowed_logo():
-    lines = LOGO.splitlines()
+def shadowed_logo(logo=LOGO):
+    lines = logo.splitlines()
     fragments = []
     for row, face in enumerate([*lines, ""]):
         shadow = " " + lines[row - 1] if row else ""
@@ -113,6 +123,18 @@ def shadowed_logo():
         if row < len(lines):
             fragments.append(("", "\n"))
     return fragments
+
+
+LOGOS = [(max(map(get_cwidth, logo.splitlines())) + 1, shadowed_logo(logo))
+         for logo in (LOGO, COMPACT_LOGO)]
+
+
+def header_logo():
+    columns = get_app().output.get_size().columns
+    for width, logo in LOGOS:
+        if width <= columns:
+            return logo
+    return [("", " OPENSURGERY"[:columns])]
 
 
 class InputCancelled(ValueError):
@@ -461,7 +483,7 @@ class Terminal:
         layout = HSplit(
             [
                 ConditionalContainer(Window(
-                    FormattedTextControl(shadowed_logo()),
+                    FormattedTextControl(header_logo),
                     dont_extend_height=True,
                     wrap_lines=False,
                     style="class:header",

@@ -10,7 +10,8 @@ from textwrap import wrap
 
 from .storage import read
 
-WHITE = "#f5f5f5"
+WHITE = "#ffffff"
+PINK = "#ff87af bold"
 GREEN = "#68ef96 bold"
 YELLOW = "#ffcd54 bold"
 CYAN = "#61dbff bold"
@@ -195,15 +196,15 @@ class LayerMap:
         title, items = self.candidates()
         if not items:
             gap = "   " if width >= 22 else " "
-            return [(VIOLET, f" {title}{gap}"), (WHITE, "None")]
+            return [(PINK, f" {title}{gap}"), (WHITE, "None")]
         for count in range(len(items), 0, -1):
             labels = "   ".join(item.label for item in items[:count])
             more = f"  +{len(items)-count}" if count < len(items) else ""
             text = f" {title}   {labels}{more}"
             if len(text) <= width:
                 hint = "   F5" if len(text) + 5 <= width else ""
-                return [(VIOLET, f" {title}   "), (WHITE, labels), (DIM, more + hint)]
-        return [(VIOLET, " " + title[:width-6]), (DIM, " · F5")]
+                return [(PINK, f" {title}   "), (WHITE, labels), (DIM, more + hint)]
+        return [(PINK, " " + title[:width-6]), (DIM, " · F5")]
 
     def locate(self, spec):
         """Return only known coordinates. A weight offset is not a neuron index."""
@@ -336,9 +337,11 @@ class LayerMap:
                 used, cap = passes
                 count = f"{used}/{cap}" if used is not None else str(cap)
                 label = "Passes" if used is not None else "Pass cap"
-                line = f" {label}  {count}"
-                hint = "   F6 change cap" if len(line) + 16 <= room else "  F6"
-                rows.append([(WHITE, line[:room]), (DIM, hint if len(line) + len(hint) <= room else "")])
+                prefix = f" {label}  "
+                space = room - len(prefix)
+                hint = "   F6 change cap" if len(count) + 16 <= space else "  F6"
+                rows.append([(PINK, prefix), (WHITE, count[:space]),
+                             (DIM, hint if len(count) + len(hint) <= space else "")])
             start = 0 if beside else len(rows)
             while len(rows) < start + len(LEGEND):
                 rows.append([])
@@ -385,7 +388,8 @@ class LayerMap:
                 ruler += "   F5 details"
             rows.append([(DIM, ruler)])
         rows.append(output)
-        output.append((WHITE, " Layers " + ("‹" if left else " ")))
+        output.append((PINK, " Layers "))
+        output.append((DIM, "‹" if left else " "))
         for n in visible:
             style = self.style(n, active)
             output.append((style, "│" if style == WHITE else "┃"))

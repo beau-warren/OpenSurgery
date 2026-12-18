@@ -122,35 +122,33 @@ class Workbench:
         lease = state.get("lease") or {}
         meter = "\n " + cloud.meter(lease) if "started_at" in lease else ""
         model = f"{selected['model']} · {surgeon.mode_label(selected)}" if selected else "—"
-        agents = []
+        agents = None
         if surgeon.uses_team(selected):
-            agents = [("", "\n Agents  ")]
             limit = (state if session else self.prefs).get("reviewer_limit", team.DEFAULT_REVIEWERS)
             counts = self.agents
             if self.specialists:
                 active, queued = self.specialists
                 if active:
-                    agents.append(("ansibrightgreen", f"{active} specialists active · {queued} queued"))
+                    agents = f"{active} specialists active · {queued} queued"
                 else:
-                    agents.append(("ansiyellow", f"Specialists waiting · {queued} queued"))
+                    agents = f"Specialists waiting · {queued} queued"
             elif counts is None:
-                agents.append(("", "Idle"))
+                agents = "Idle"
             else:
                 active, total = counts
                 label = "subagent" if active == 1 else "subagents"
-                agents.append(("ansibrightgreen", f"1 lead + {active} {label}"))
+                agents = f"1 lead + {active} {label}"
                 if total != active:
-                    agents.append(("", f"  ·  {total} spawned this request"))
-            agents.append(("", f"  ·  Lead + {limit} max"))
+                    agents += f"  ·  {total} spawned this request"
+            agents += f"  ·  Lead + {limit} max"
         return [
-            ("", f" {state.get('name', 'OpenSurgery')}   ·   {status}\n"),
+            (layers.WHITE, f" {state.get('name', 'OpenSurgery')}   ·   {status}\n"),
             *status_rows(
                 state.get("patient", "—"), model, gpu, mode,
                 download.percent() if download is not None else self.upload_percent,
-                downloading=download is not None,
+                downloading=download is not None, agents=agents,
             ),
-            *agents,
-            ("", meter),
+            (layers.WHITE, meter),
         ]
 
     def update_agents(self, counts):
