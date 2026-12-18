@@ -172,6 +172,9 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
 
     def check_turn(response):
         nonlocal cells, notebook_first
+        # The operator may have lowered the cap while the surgeon was answering.
+        if session and session.log["passes"] >= session.limit:
+            raise study.PassLimitReached
         if session and isinstance(response, dict):
             if notebook_first and set(response) in ({"confirm"}, {"defer_forward"}):
                 action = next(iter(response))
@@ -249,6 +252,8 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
     for turn in range(405 if session else 13):
         prompt = instruction
         if session:
+            if session.log["passes"] >= session.limit:
+                raise study.PassLimitReached
             data["study"] = session.context()
             if notebook_first and session.log["passes"] < session.limit:
                 # Plan in the notebook before showing the narrower matched-round menu.
@@ -272,7 +277,7 @@ def ask_with_inspection(engine, instruction, data, catalog, selected, files, *, 
             # Keep GPU and provider errors outside the response correction loop.
             try:
                 entry = session.handle(result[1])
-                if "pass_number" in entry and session.log["passes"] >= session.limit:
+                if session.log["passes"] >= session.limit:
                     raise study.PassLimitReached
                 info = entry.get("summary", {})
                 if info.get("model") == "both" and info["type"] == "generate":

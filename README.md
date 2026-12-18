@@ -39,7 +39,7 @@ The transcript shows the surgeon’s questions and explanations in white and the
 
 ### Follow layer activity
 
-Once OpenSurgery identifies the model’s layers, the header shows one bar per layer. A color key appears beside the bars or below them when space is tight. **Idle** (white) means no current activity. **Active** (green) means inspection or review. **Trial** (yellow) marks a temporary weight test, and **Saved** (cyan) marks a saved edit.
+Once OpenSurgery identifies the model’s layers, the header shows one bar per layer. The color key stacks vertically beside the diagram and moves below it when space is tight. **Idle** (white) means no current activity. **Active** (green) means inspection or review. **Trial** (yellow) marks a temporary weight test, and **Saved** (cyan) marks a saved edit.
 
 `L7  N12, N85` means neurons 12 and 85 in layer 7. `H` identifies an attention head and `C` a matrix column. A whole-layer read shows just the layer and activity. An ordinary forward pass without a specific target leaves the bars alone.
 
@@ -136,6 +136,8 @@ For a GPU you kept running, choose **Reconnect to running GPU** and then **Conti
 ### Choosing a research pass cap
 
 Use `/settings` → `/research passes` to choose 10, 25, 50, 100 or 250 passes, or enter a positive whole number under **Custom amount**. The default is 50. The cap counts successful exploratory requests for the current goal and checkpoint. A request can include many prompts and model calls. Changing the cap preserves completed passes. The surgeon can submit a proposal early.
+
+During research, the header shows completed passes and the cap. Press **F6**, choose `/research passes` or open `/settings` → `/research passes` in either single or team mode. Enter the **new total**, press Enter to review, then Enter to save or Esc to cancel. Changing 43/50 to 60 leaves 17 passes. A pass already running finishes first. If the new cap has been reached, the surgeon reviews the findings before starting another exploratory pass. Raising the cap while the decision menu is open leaves that decision with you. Choose **Keep researching** to use the higher total. The setting stays with this session and leaves the GPU budget unchanged.
 
 At the cap, discovery stops and the surgeon summarizes the findings, risks and recommendation. Use PgUp to review the evidence. Choose one of two actions.
 
@@ -253,7 +255,7 @@ The suggested budget is **$5 per rental**. The header shows elapsed time, estima
 
 Use **F3** or `/budget` while a GPU is running, even while the surgeon is working. Enter a new total in USD and confirm it with Enter. Esc cancels. The total includes spending since launch, must exceed current estimated spend, and becomes this session's budget for later rentals. The original launch time and other sessions' defaults stay unchanged.
 
-The shutdown prompt appears when research finishes or you pause. **Yes** requests termination. **No** keeps billing active and opens a menu for continued research, discussion, pausing or shutdown. The original rental budget stays in effect. Ordinary exit, budget exhaustion, the idle cutoff and unrecoverable failures still trigger cleanup.
+When research finishes or you pause, **Terminate instance?** appears in red above the choices. **Yes** requests termination. **No** keeps billing active and opens a menu for continued research, discussion, pausing or shutdown. The original rental budget stays in effect. Ordinary exit, budget exhaustion, the idle cutoff and unrecoverable failures still trigger cleanup.
 
 ### Close the terminal and keep the GPU
 

@@ -17,11 +17,13 @@ class ChoiceMenu(UIControl):
         self.matches = []
         self.index = 0
         self.default = ""
+        self.title = ""
         self.custom = False
         self.custom_value = None
 
-    def open(self, options, query="", default="", custom=False):
+    def open(self, options, query="", default="", custom=False, *, title=""):
         self.options = options
+        self.title = title
         self.default = default
         self.custom = custom
         self.filter(query)
@@ -54,15 +56,21 @@ class ChoiceMenu(UIControl):
             self.accept(self.matches[index])
 
     def preferred_width(self, max_available_width):
-        return min(max_available_width, max((get_cwidth(x) for x in self.matches), default=16) + 8)
+        longest = max((get_cwidth(x) for x in self.matches), default=16)
+        return min(max_available_width, max(longest + 8, get_cwidth(self.title) + 4))
 
     def preferred_height(self, width, max_available_height, wrap_lines, get_line_prefix):
-        return min(max_available_height, 8, max(1, len(self.matches)))
+        return min(max_available_height, 8, max(1, len(self.matches)) + bool(self.title))
 
     def create_content(self, width, height):
         matches, selected, custom = self.matches, self.index, self.custom_value
+        title = self.title
 
         def line(i):
+            if title:
+                if i == 0:
+                    return [("class:menu.title", ("  " + title).ljust(width))]
+                i -= 1
             if not matches:
                 return [("class:menu.empty", "  No matches")]
             label = matches[i]
@@ -76,14 +84,14 @@ class ChoiceMenu(UIControl):
 
         return UIContent(
             get_line=line,
-            line_count=max(1, len(matches)),
-            cursor_position=Point(0, selected),
+            line_count=max(1, len(matches)) + bool(title),
+            cursor_position=Point(0, selected + bool(title)),
             show_cursor=False,
         )
 
     def mouse_handler(self, event):
         if event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
-            self.choose(event.position.y)
+            self.choose(event.position.y - bool(self.title))
         elif event.event_type in (MouseEventType.SCROLL_DOWN, MouseEventType.SCROLL_UP):
             self.move(1 if event.event_type == MouseEventType.SCROLL_DOWN else -1)
         return None

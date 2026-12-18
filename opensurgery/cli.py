@@ -42,6 +42,7 @@ class Workbench:
     def __init__(self, ui):
         self.ui = ui
         self.session = None
+        self.active_study = None
         self.agents = None
         self.specialists = None
         self.download = None
@@ -72,9 +73,19 @@ class Workbench:
             state = self.state()
             if standby.marker(state.get("lease")) and not allow_standby:
                 raise ValueError("GPU still billing. Use /resume surgery session or /recover GPU.")
-            if not surgeon.uses_team(state.get("surgeon") or {}):
-                yield state
-                return
+            team_mode = surgeon.uses_team(state.get("surgeon") or {})
+
+            def pass_cap(amount=None):
+                if amount is not None:
+                    with SAVE_LOCK:
+                        if self.ui.live_passes is not pass_cap or standby.marker(state.get("lease")):
+                            raise ValueError("This session is no longer active.")
+                        if type(amount) is not int or amount < 1:
+                            raise ValueError("Enter a positive whole number of passes.")
+                        save(session / "session.json", dict(state, research_passes=amount))
+                        state["research_passes"] = amount
+                book = self.active_study
+                return (book.log["passes"] if book else None, state.get("research_passes", 50))
 
             def change(amount):
                 with SAVE_LOCK:
@@ -82,12 +93,16 @@ class Workbench:
                         raise ValueError("This session is no longer active.")
                     self.save_reviewer_limit(session / "session.json", state, amount)
 
-            self.ui.set_live_reviewers(change)
+            self.ui.set_live_passes(pass_cap)
+            if team_mode:
+                self.ui.set_live_reviewers(change)
             try:
                 yield state
             finally:
                 with SAVE_LOCK:
-                    self.ui.set_live_reviewers(None)
+                    self.ui.set_live_passes(None)
+                    if team_mode:
+                        self.ui.set_live_reviewers(None)
 
     def status(self):
         session = self.session
@@ -749,16 +764,21 @@ class Workbench:
                     "You review the results and approve the exact edits before any checkpoint change.")
         extend = "Keep researching"
         finish = "End discovery and finalize edits"
-        choice = self.pick(f"Pass {used} · PgUp to review findings", [extend, finish])
+        # The cap can change during the briefing or while this menu is open.
+        choice = extend if book.limit > used else self.pick(
+            f"Pass {used} · PgUp to review findings", [extend, finish]
+        )
         if choice == extend:
-            extra = self.pass_amount("Additional exploratory passes", 10)
+            extra = self.pass_amount("Additional exploratory passes", 10) if book.limit <= used else None
             if self.ui.paused.is_set():
                 return
-            book.limit = state["research_passes"] = used + extra
-            report.update(decision="Continue", new_limit=book.limit)
-            save(book.path, book.log)
-            state["mode"] = "Surgeon review"
-            save(self.session / "session.json", state)
+            with SAVE_LOCK:
+                if extra is not None and book.limit <= used:
+                    book.limit = used + extra
+                report.update(decision="Continue", new_limit=book.limit)
+                save(book.path, book.log)
+                state["mode"] = "Surgeon review"
+                save(self.session / "session.json", state)
             self.ui.say(f"Continuing from pass {used} · new session cap {book.limit} · GPU budget unchanged")
             return
         if choice != finish or self.ui.paused.is_set():
@@ -1331,6 +1351,8 @@ class Workbench:
 
             notebook = study.Study(self.session, state, workflow.checkpoint_identity(state),
                                    catalog, files, held_out, self.ui, get_worker)
+            self.active_study = notebook
+            resources.callback(setattr, self, "active_study", None)
             notebook.reserve(pair[k] for record in rounds for pair in record.get("validation", {}).get("pairs", [])
                              for k in ("prompt", "control"))
             engine.study = notebook
@@ -1363,9 +1385,9 @@ class Workbench:
             elif (notebook and notebook.log["passes"] >= notebook.limit
                   and not (last and last["status"] == "measured" and last.get("validation"))):
                 current = self.review_pass_limit(state, engine, notebook, context)
-                if notebook.log["passes"] < notebook.limit:
-                    continue
                 if not current:
+                    if state["mode"] == "Surgeon review":
+                        continue
                     return
                 rounds.append(current)
                 save(path, rounds)

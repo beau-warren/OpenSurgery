@@ -355,7 +355,7 @@ class Study:
     ):
         self.catalog, self.files, self.ui, self.worker = catalog, files, ui, worker
         self.practice = (state.get("training") or {}).get("rows", [])
-        self.limit = state.get("research_passes", 50)
+        self.state = state
         key = json.dumps([state["goal"], checkpoint], sort_keys=True).encode()
         self.root = session / "studies" / hashlib.sha256(key).hexdigest()
         self.results = self.root / "passes"
@@ -379,6 +379,15 @@ class Study:
         self.kernel = None
         self.fallback = None
         self.batch = None
+
+    @property
+    def limit(self):
+        # Live changes and resumed research use the same session total.
+        return self.state.get("research_passes", 50)
+
+    @limit.setter
+    def limit(self, amount):
+        self.state["research_passes"] = amount
 
     def pending(self):
         partial = read(self.root / "pending.json", {})

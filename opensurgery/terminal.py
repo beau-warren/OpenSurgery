@@ -13,7 +13,7 @@ from prompt_toolkit.formatted_text import fragment_list_width
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.mouse import load_mouse_bindings
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import HSplit, Layout, Window
+from prompt_toolkit.layout import Dimension, HSplit, Layout, Window
 from prompt_toolkit.layout.containers import ConditionalContainer, Float, FloatContainer
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.margins import ScrollbarMargin
@@ -256,6 +256,7 @@ class Terminal:
         self.copy_mode = False
         self.live_budget = None
         self.live_reviewers = None
+        self.live_passes = None
         self.limit_editor = None
         self.limit_confirm = None
         self.limit_visible = False
@@ -376,6 +377,13 @@ class Terminal:
             if self.live_reviewers and not self.mask:
                 self.open_limit("/agent limit")
 
+        @keys.add("f6", filter=~viewing)
+        def edit_pass_limit(event):
+            if self.live_passes and not self.mask:
+                self.open_limit("/research passes")
+            elif not self.busy and not self.waiting:
+                self.accept_input("/research passes")
+
         @keys.add("pageup")
         def up(event):
             self.move_history(max(1, self.transcript_height() - 1))
@@ -433,7 +441,10 @@ class Terminal:
         for binding in load_mouse_bindings().bindings:
             keys.add(*binding.keys, filter=viewing, eager=True)(binding.handler)
 
-        output = Window(Transcript(self), wrap_lines=False)
+        output = Window(
+            Transcript(self), wrap_lines=False,
+            height=lambda: Dimension(min=3 if self.menu.title else 1),
+        )
         self.output = output
         editor = Window(
             BufferControl(
@@ -459,7 +470,7 @@ class Terminal:
                     dont_extend_height=True,
                     wrap_lines=False,
                     style="class:header",
-                ), filter=Condition(lambda: not self.layers.numbers or get_app().output.get_size().rows >= 22)),
+                ), filter=Condition(self.show_logo)),
                 Window(
                     FormattedTextControl(lambda: self.status()),
                     dont_extend_height=True,
@@ -469,8 +480,7 @@ class Terminal:
                 ConditionalContainer(Window(
                     FormattedTextControl(self.layer_strip), dont_extend_height=True,
                     wrap_lines=False, style="class:header",
-                ), filter=Condition(lambda: bool(self.layers.numbers)
-                    and get_app().output.get_size().rows >= 14 and get_app().output.get_size().columns >= 20)),
+                ), filter=Condition(self.show_layers)),
                 Window(height=1, char="━", style="class:edge"),
                 transcript,
                 Window(
@@ -505,6 +515,7 @@ class Terminal:
                     "confirm": "bg:#c41e2d #ffffff bold",
                     "input": "bg:#161819 #fff9ec",
                     "menu": "bg:#383d40 #ebe9df",
+                    "menu.title": "bg:#a31d24 #ffffff bold",
                     "menu.selected": "bg:#d5d2c8 #151617 bold",
                     "menu.empty": "bg:#383d40 #c1beb5",
                 }
@@ -550,7 +561,11 @@ class Terminal:
             return ()
         options = ("/budget",) if self.live_budget else ()
         if self.live_reviewers:
-            options += ("/agent limit", "/settings")
+            options += ("/agent limit",)
+        if self.live_passes:
+            options += ("/research passes",)
+        if self.live_reviewers or self.live_passes:
+            options += ("/settings",)
         return options
 
     def filter_menu(self, buffer):
@@ -564,9 +579,11 @@ class Terminal:
             self.menu.open(())
         elif self.waiting:
             choices, default, custom = self.prompt_choices
+            title = self.question if self.question == "Terminate instance?" else ""
             if choices and buffer.text.startswith(("/", "\\")):
                 choices = (*choices, *self.live_commands())
-            self.menu.open(choices, buffer.text if choices else "", default, custom)
+                title = ""
+            self.menu.open(choices, buffer.text if choices else "", default, custom, title=title)
         elif buffer.text.lstrip().startswith(("/", "\\")):
             options = ("/pause & save checkpoint", "/quit") if self.busy else MENU
             if self.busy:
@@ -597,6 +614,10 @@ class Terminal:
         self.live_reviewers = control
         self.refresh_prompt()
 
+    def set_live_passes(self, control):
+        self.live_passes = control
+        self.refresh_prompt()
+
     def refresh_prompt(self):
         # A worker prompt can arrive mid-edit. Keep the numeric confirmation
         # intact until the operator finishes or the session releases its control.
@@ -610,7 +631,13 @@ class Terminal:
             self.app.loop.call_soon_threadsafe(refresh)
 
     def limit_control(self, command):
-        return self.live_budget if command == "/budget" else self.live_reviewers
+        if command == "/budget":
+            return self.live_budget
+        if command == "/research passes":
+            return self.live_passes
+        if command == "/settings":
+            return self.live_passes or self.live_reviewers
+        return self.live_reviewers
 
     def open_limit(self, command):
         control = self.limit_control(command)
@@ -646,14 +673,21 @@ class Terminal:
             self.close_limit()
             return
         reviewers = command == "/agent limit"
+        passes = command == "/research passes"
         try:
-            amount = team.reviewer_limit(self.buffer.text) if reviewers else budget_usd(self.buffer.text)
+            if passes:
+                text = self.buffer.text.strip()
+                if not text.isdecimal() or int(text) < 1:
+                    raise ValueError("Enter a positive whole number of passes.")
+                amount = int(text)
+            else:
+                amount = team.reviewer_limit(self.buffer.text) if reviewers else budget_usd(self.buffer.text)
             if self.limit_confirm is None:
                 self.limit_confirm = amount
                 return
             if not self.limit_visible:
                 return
-            if reviewers:
+            if reviewers or passes:
                 control(amount)
             else:
                 control.change(amount)
@@ -663,14 +697,38 @@ class Terminal:
             self.limit_error = str(error)
             return
         self.close_limit()
-        if reviewers:
+        if passes:
+            self.say(f"Exploratory pass cap saved · {amount} total. Completed passes count. GPU budget unchanged.")
+            if self.waiting and "Keep researching" in self.prompt_choices[0]:
+                self.say("Choose Keep researching to continue with the new cap.")
+        elif reviewers:
             self.say(f"Lead + {amount} max saved for this session. Applies to the next request.")
         else:
             self.say(f"Session GPU budget saved · ${amount:.2f} total per rental. Clock unchanged.")
 
+    def show_layers(self):
+        size = self.app.output.get_size()
+        if not self.layers.numbers or size.columns < 20:
+            return False
+        # Keep the shutdown question and both options together on short terminals.
+        minimum = 18 if self.menu.title else 14
+        if not self.layers.legend_beside(size.columns):
+            minimum += 4
+        return size.rows >= minimum
+
+    def show_logo(self):
+        size = self.app.output.get_size()
+        if not self.show_layers():
+            return size.rows >= 20 if self.menu.title else not self.layers.numbers
+        minimum = 26 if self.menu.title else 22
+        if not self.layers.legend_beside(size.columns):
+            minimum += 4
+        return size.rows >= minimum
+
     def layer_strip(self):
         size = self.app.output.get_size()
-        return self.layers.strip(size.columns, size.rows)
+        passes = self.live_passes() if self.live_passes else None
+        return self.layers.strip(size.columns, size.rows, passes)
 
     def input_hint(self):
         if self.copy_mode:
@@ -680,6 +738,14 @@ class Terminal:
         if self.limit_editor is not None:
             if self.editing == "/settings":
                 return " Session settings · Type to filter  ↑↓ Enter Esc"
+            if self.editing == "/research passes":
+                used, cap = self.limit_editor[1]()
+                if self.limit_confirm is not None:
+                    self.limit_visible = True
+                    note = " · Review after current work" if used is not None and self.limit_confirm <= used else ""
+                    return f" Set cap to {self.limit_confirm} total?{note} · Enter confirms · Esc cancels"
+                current = f"{used}/{cap} used" if used is not None else f"cap {cap}"
+                return self.limit_error or f" Passes · {current} · New total · Enter to review · Esc cancels"
             if self.limit_confirm is not None:
                 self.limit_visible = True
                 if self.editing == "/agent limit":
@@ -696,7 +762,11 @@ class Terminal:
             shortcut += " · F4 agent cap"
         if self.layers.numbers and not self.mask and not self.confirming:
             shortcut += " · F5 layers"
+        if self.live_passes and not self.mask:
+            shortcut += " · F6 passes"
         if self.menu.options:
+            if self.menu.title:
+                return " Yes shuts down the GPU · No keeps it running and billing · ↑↓ Enter"
             return (
                 (self.question or "Commands")
                 + shortcut
@@ -706,6 +776,8 @@ class Terminal:
             # The UI loop draws the hint before it handles another keypress.
             self.confirm_visible = self.confirming
             return self.question + shortcut + " · Esc cancels"
+        if self.live_passes:
+            return "/ commands" + shortcut + " · PgUp history"
         return "/ or \\ commands · Tab" + shortcut + " · PgUp/PgDn history · F2 copy"
 
     def transcript_height(self):

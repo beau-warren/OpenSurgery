@@ -204,8 +204,8 @@ class LayerMap:
             text = f" {title}   {labels}{more}"
             if len(text) <= width:
                 hint = "   F5" if len(text) + 5 <= width else ""
-                return [(VIOLET, f"\n {title}   "), (WHITE, labels), (DIM, more + hint)]
-        return [(VIOLET, "\n " + title[:width-6]), (DIM, " · F5")]
+                return [(VIOLET, f" {title}   "), (WHITE, labels), (DIM, more + hint)]
+        return [(VIOLET, " " + title[:width-6]), (DIM, " · F5")]
 
     def locate(self, spec):
         """Return only known coordinates. A weight offset is not a neuron index."""
@@ -321,95 +321,113 @@ class LayerMap:
             return YELLOW if active[number].trial else GREEN
         return CYAN if self.history[number].saved else WHITE
 
-    def strip(self, width, height):
+    def legend_beside(self, width):
+        # Allow ten columns for the chart labels and twelve for the color key.
+        return width >= 36 and len(self.numbers) <= width - 22
+
+    def strip(self, width, height, passes=None):
         with self.lock:
             if not self.numbers or width < 20 or height < 14:
                 return []
-            active = self.current()
-            # Preserve the lead's target order within each priority group.
-            labels = sorted(active, key=lambda n: not active[n].trial)
-            start = 9
-            room = width - start - 1
-            center = self.numbers.index(labels[0]) if labels else 0
-            left = max(0, min(center - room // 2, len(self.numbers) - room))
-            visible = self.numbers[left : left + room]
-            spacing = len(str(visible[-1])) + 1
-            numbered = len(visible) * spacing - 1 <= room
-            step = spacing if numbered else 2 if len(visible) * 2 - 1 <= room else 1
-            positions = {n: start + i * step for i, n in enumerate(visible)}
+            beside = self.legend_beside(width)
+            room = width - 12 if beside else width
+            rows = self._diagram(room, height)
+            if height >= 18 and (line := self.candidate_line(room)):
+                rows.append(line)
+            if passes is not None:
+                used, cap = passes
+                count = f"{used}/{cap}" if used is not None else str(cap)
+                label = "Passes" if used is not None else "Pass cap"
+                line = f" {label}  {count}"
+                hint = "   F6 change cap" if len(line) + 16 <= room else "  F6"
+                rows.append([(WHITE, line[:room]), (DIM, hint if len(line) + len(hint) <= room else "")])
+            start = 0 if beside else len(rows)
+            while len(rows) < start + len(LEGEND):
+                rows.append([])
+            for i, (style, label) in enumerate(LEGEND, start):
+                row = rows[i]
+                space = width - 10 - sum(len(text) for _, text in row) if beside else 1
+                row.extend([("", " " * space), (style, "● " + label)])
             output = []
-            if height >= 22:
-                ticks = [" "] * width
-                end = -1
-                for n, x in positions.items():
-                    if not numbered and n not in (visible[0], visible[-1]) and n % 5:
-                        continue
-                    last = min(positions[visible[-1]], width - len(str(visible[-1])))
-                    x = last if n == visible[-1] else x
-                    if x <= end or (n != visible[-1] and x + len(str(n)) >= last):
-                        continue
-                    ticks[x : x + len(str(n))] = str(n)
-                    end = x + len(str(n))
-                ruler = "".join(ticks).rstrip()[:width]
-                if len(ruler) + 13 <= width:
-                    ruler += "   F5 details"
-                output.append((DIM, ruler + "\n"))
-            output.append((WHITE, " Layers " + ("‹" if left else " ")))
-            for n in visible:
-                style = self.style(n, active)
-                output.append((style, "│" if style == WHITE else "┃"))
-                if step > 1 and n != visible[-1]:
-                    output.append(("", " " * (step - 1)))
-            clipped = left + len(visible) < len(self.numbers)
-            if clipped:
-                output.append((DIM, "›"))
-            used = positions[visible[-1]] + 1 + int(clipped)
-            inline = legend(width - used - 3)
-            if inline:
-                output.extend([("", "   "), *inline])
-            limit = 3 if height >= 32 else 2 if height >= 26 else 1
-            shown = [n for n in labels if n in positions][:limit]
-            extra = len(labels) - len(shown)
-            for index, n in enumerate(sorted(shown, reverse=True)):
-                x = positions[n]
-                label = units(active[n].targets) or ", ".join(sorted(active[n].owners))
-                label = f"L{n}  {label}"
-                suffix = f"  +{extra} · F5" if extra and index == 0 else ""
-                # Keep the connector on the layer's exact column, even near the right edge.
-                style = self.style(n, active)
-                output.append(("", "\n"))
-                if x + 3 + len(label) + len(suffix) <= width:
-                    guide = [" "] * x
-                    for m in shown:
-                        if positions[m] < x:
-                            guide[positions[m]] = "│"
-                    output.extend(
-                        [(DIM, "".join(guide)), (style, "└─ " + label), (DIM, suffix)]
-                    )
-                elif len(label) + len(suffix) + 3 <= x + 1:
-                    output.extend(
-                        [
-                            (DIM, suffix),
-                            (style, label.rjust(x - 2 - len(suffix)) + " ─┘"),
-                        ]
-                    )
-                else:
-                    size = max(1, width - len(suffix) - 2)
-                    text = label if len(label) <= size + 1 else label[:size] + "…"
-                    output.extend([(style, " " + text), (DIM, suffix)])
-            # Keep the connectors directly below the bars on crowded screens.
-            if not inline:
-                indent = start if width >= start + 34 else 1 if width >= 24 else 0
-                key = legend(width - indent)
-                output.append(("", "\n" + " " * indent))
-                if key:
-                    output.extend(key)
-                else:
-                    for i, (style, label) in enumerate(LEGEND):
-                        output.append((style, ("\n" if i == 2 else "") + " " + label))
-            if height >= 18:
-                output.extend(self.candidate_line(width))
+            for i, row in enumerate(rows):
+                if i:
+                    output.append(("", "\n"))
+                output.extend(row)
             return output
+
+    def _diagram(self, width, height):
+        rows = []
+        active = self.current()
+        # Preserve the lead's target order within each priority group.
+        labels = sorted(active, key=lambda n: not active[n].trial)
+        start = 9
+        room = width - start - 1
+        center = self.numbers.index(labels[0]) if labels else 0
+        left = max(0, min(center - room // 2, len(self.numbers) - room))
+        visible = self.numbers[left : left + room]
+        spacing = len(str(visible[-1])) + 1
+        numbered = len(visible) * spacing - 1 <= room
+        step = spacing if numbered else 2 if len(visible) * 2 - 1 <= room else 1
+        positions = {n: start + i * step for i, n in enumerate(visible)}
+        output = []
+        if height >= 22:
+            ticks = [" "] * width
+            end = -1
+            for n, x in positions.items():
+                if not numbered and n not in (visible[0], visible[-1]) and n % 5:
+                    continue
+                last = min(positions[visible[-1]], width - len(str(visible[-1])))
+                x = last if n == visible[-1] else x
+                if x <= end or (n != visible[-1] and x + len(str(n)) >= last):
+                    continue
+                ticks[x : x + len(str(n))] = str(n)
+                end = x + len(str(n))
+            ruler = "".join(ticks).rstrip()[:width]
+            if len(ruler) + 13 <= width:
+                ruler += "   F5 details"
+            rows.append([(DIM, ruler)])
+        rows.append(output)
+        output.append((WHITE, " Layers " + ("‹" if left else " ")))
+        for n in visible:
+            style = self.style(n, active)
+            output.append((style, "│" if style == WHITE else "┃"))
+            if step > 1 and n != visible[-1]:
+                output.append(("", " " * (step - 1)))
+        clipped = left + len(visible) < len(self.numbers)
+        if clipped:
+            output.append((DIM, "›"))
+        limit = 3 if height >= 32 else 2 if height >= 26 else 1
+        shown = [n for n in labels if n in positions][:limit]
+        extra = len(labels) - len(shown)
+        for index, n in enumerate(sorted(shown, reverse=True)):
+            x = positions[n]
+            label = units(active[n].targets) or ", ".join(sorted(active[n].owners))
+            label = f"L{n}  {label}"
+            suffix = f"  +{extra} · F5" if extra and index == 0 else ""
+            # Keep the connector on the layer's exact column, even near the right edge.
+            style = self.style(n, active)
+            output = []
+            rows.append(output)
+            if x + 3 + len(label) + len(suffix) <= width:
+                guide = [" "] * x
+                for m in shown:
+                    if positions[m] < x:
+                        guide[positions[m]] = "│"
+                output.extend(
+                    [(DIM, "".join(guide)), (style, "└─ " + label), (DIM, suffix)]
+                )
+            elif len(label) + len(suffix) + 3 <= x + 1:
+                output.extend(
+                    [
+                        (DIM, suffix),
+                        (style, label.rjust(x - 2 - len(suffix)) + " ─┘"),
+                    ]
+                )
+            else:
+                size = max(1, width - len(suffix) - 2)
+                text = label if len(label) <= size + 1 else label[:size] + "…"
+                output.extend([(style, " " + text), (DIM, suffix)])
+        return rows
 
     def candidate_details(self, width):
         with self.lock:
