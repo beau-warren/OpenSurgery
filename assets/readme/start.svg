@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="225" height="40" viewBox="0 0 225 40" role="img" aria-label="Start a surgery">
-  <rect width="225" height="40" rx="3" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="40" viewBox="0 0 256 40" role="img" aria-label="Surgery workflow">
+  <rect width="256" height="40" rx="3" fill="#fff"/>
   <rect y="5" width="4" height="30" fill="#bc1731"/>
-  <text x="14" y="28" fill="#b3122c" font-family="DejaVu Sans, Arial, sans-serif" font-size="23" font-weight="700">Start a surgery</text>
+  <text x="14" y="28" fill="#b3122c" font-family="DejaVu Sans, Arial, sans-serif" font-size="23" font-weight="700">Surgery workflow</text>
 </svg>

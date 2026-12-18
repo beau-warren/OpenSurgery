@@ -2,7 +2,7 @@
 
 **OpenSurgery** is a terminal workbench for studying how an LLM’s weights affect its answers. A **surgeon** model investigates an open-weight **patient** model. You decide which edits to save.
 
-[Install](#install) · [Start a surgery](#start) · [Chat with a patient](#chat) · [Research guide](docs/research.md)
+[Install](#install) · [Surgery workflow](#start) · [Patient chat workflow](#chat) · [Mechanistic interpretability](#interpretability) · [Research guide](docs/research.md)
 
 ## ![Capabilities and outputs](assets/readme/capabilities.svg)
 
@@ -68,19 +68,43 @@ Press `/` or `\`, then type to filter. Click or press **Enter** to select. **Esc
 | Top Candidates | `P8 L12 4N` tested four neurons in layer 12 on pass 8. **None** means no ranked drafts. |
 | Passes | 12 of 50 exploratory passes used. At the cap, extend research or request a final proposal. |
 
-## <a name="start"></a>![Start a surgery](assets/readme/start.svg)
+## <a name="interpretability"></a>![Mechanistic Interpretability](assets/readme/interpretability.svg)
 
-1. Choose `/surgeon model` → single or team → OpenAI or Gemini → model.
-2. Select `/start new surgery`. Name the session, enter a Hugging Face safetensors model such as `Qwen/Qwen3-0.6B` and choose a new destination such as `your-account/metric-test`.
-3. Enter a dataset or leave it blank for an interview. Give a specific goal, such as *“Convert meters to centimeters using only the number and unit. Keep other arithmetic accurate.”*
-4. Set the budget. After the local download, choose a GPU quote. **Enter** at the red launch prompt starts billing.
-5. Review the evidence and proposed edits. Approve, reject or keep investigating. After editing, type `OPEN` for the paper, press **Enter** to keep the checkpoint local or type `UPLOAD` to publish privately.
+Mechanistic interpretability asks how specific model components produce a behavior. For example, which neurons help the patient format a conversion as `125 cm`?
 
-## <a name="chat"></a>![Chat with a patient](assets/readme/chat.svg)
+1. **Locate the trial.** In the header’s layer diagram, the yellow bar at `L12` marks a temporary weight change. The label `N37–40` identifies the four neurons involved.
+2. **Press F5 to see what was tested.** Layer 12 shows eight components screened (**Scan**), four tested together (**Test**), one trial (**Trials**) and zero saved edits (**Saved**). In this simulation, pass 8 changed three of eight replies. Read the replies to judge whether they improved.
+3. **Check the final report.** Use `/open research paper`. Compare **Mechanistic evidence** with **Weight changes and rationale** to see which edits the surgeon tested and which you saved. **Before and after** shows how replies changed and, when recorded, which layers’ activations shifted.
 
-1. After saving an edit, choose `/chat with patient` → **Edited patient only** or **Compare original and edited**. No upload is required.
-2. Approve the GPU quote and send a prompt. Comparison runs both models on one GPU. Type `/reset` to clear both histories.
-3. Press **Enter** on a blank line to finish. At **Terminate instance?**, **Yes** requests shutdown. **No** keeps billing active.
+If the format improves while unrelated arithmetic stays accurate, the group may contribute to formatting. To isolate one neuron’s role, ask the surgeon to test it separately. Use `/evaluate patient` on unseen prompts to check whether the effect holds.
+
+<details>
+<summary>View the F5 screen for this simulated session</summary>
+
+![F5 layer activity showing the pass 8 candidate and the four neurons tested together in layer 12](assets/layer-activity.png)
+
+</details>
+
+## <a name="start"></a>![Surgery workflow](assets/readme/start.svg)
+
+1. **Choose a surgeon.** Launch `./opensurgery.sh`. Under `/surgeon model`, choose single or team mode, OpenAI or Gemini, then a model.
+2. **Start a session.** Select `/start new surgery`. Name the session, enter a Hugging Face safetensors model such as `Qwen/Qwen3-0.6B` and choose a new destination such as `your-account/metric-test`.
+3. **Define success.** Supply a dataset or leave it blank for a surgeon-led interview. For the goal, try *“Convert meters to centimeters using only the number and unit. Keep other arithmetic accurate.”*
+4. **Launch the GPU.** Set a rental budget. OpenSurgery downloads missing weights locally. Select a quote and press **Enter** at the red prompt to start billing and transfer the model to the GPU.
+5. **Follow the investigation.** The surgeon compares baseline answers against reversible trials and checks promising edits on fresh prompts. Review the proposed weights, evidence and risks. You can discuss the findings, request more experiments or reject the plan.
+6. **Fine-tune the patient.** Choose **Proceed with weight adjustments** to approve direct edits to the selected weights. OpenSurgery verifies the new checkpoint and replays the supporting prompts when available. At **Terminate instance?**, choose **Yes** to end the rental or **No** to [compare both models](#chat) first.
+7. **Review and publish.** After shutdown, type `OPEN` at the publication prompt to read the paper. Press **Enter** to keep the checkpoint local. To publish, confirm the private Hugging Face destination and type `UPLOAD`. You need a write token. You can also use `/publish checkpoint` later.
+
+## <a name="chat"></a>![Patient chat workflow](assets/readme/chat.svg)
+
+You can chat after the first saved edit, before uploading to Hugging Face. Choose a path based on your GPU status.
+
+- **GPU running after surgery** — Choose **No** at **Terminate instance?**, then **Compare original and edited**. Both models must fit on the GPU.
+- **GPU off** — Open `/chat with patient`, select an edited session if prompted, then choose **Edited patient only** or **Compare original and edited**. Review and approve the rental quote.
+
+1. **Test the change.** Ask *“Convert 1.25 meters to centimeters.”* Check for `125 cm`. In comparison mode, both models receive the same prompt. The original answers on the left and the edited model on the right.
+2. **Check for side effects.** In comparison mode, type `/reset` to clear both histories. Try *“What is 7 × 8?”* to check unrelated arithmetic.
+3. **Finish.** Press **Enter** on an empty line. Choose **Yes** at **Terminate instance?** to request shutdown. **No** keeps billing active.
 
 > If **Terminating** persists, check Lambda and use `/recover GPU` to retry shutdown.
 
