@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use OpenSurgery in your research, please cite the software using this information."
+type: software
+title: OpenSurgery
+authors:
+  - name: "beau-warren"
+    website: "https://github.com/beau-warren"
+version: "2.1.0"
+repository-code: "https://github.com/beau-warren/OpenSurgery"
+license: Apache-2.0

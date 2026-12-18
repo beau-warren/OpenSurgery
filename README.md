@@ -1,5 +1,7 @@
 ![OpenSurgery — a surgical scalpel cuts into a processor](assets/opensurgery-banner.webp)
 
+Created by [**@beau-warren**](https://github.com/beau-warren) · [Cite OpenSurgery](CITATION.cff)
+
 **OpenSurgery** is a terminal workbench for studying how an LLM’s weights affect its answers. A **surgeon** model investigates an open-weight **patient** model. You decide which edits to save.
 
 [Install](#install) · [Surgery workflow](#start) · [Patient chat workflow](#chat) · [Mechanistic interpretability](#interpretability) · [Research guide](docs/research.md)
@@ -129,7 +131,7 @@ The offline demo needs no keys or GPU. For interactive use, install the engine o
 
 Connect a surgeon under `/surgeon` → `/subscriptions`. Add a Lambda key under `/settings` → `/tool APIs`. Add a Hugging Face token for restricted downloads or publishing. Keep `.env` and `.opensurgery/` private.
 
-[Research and recovery guide](docs/research.md) · [Apache 2.0 license](LICENSE)
+[Research and recovery guide](docs/research.md) · [Apache 2.0 license](LICENSE) · [Attribution](NOTICE)
 
 ## ![Sources and credits](assets/readme/sources.svg)
 

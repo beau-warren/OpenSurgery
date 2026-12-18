@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """Offline planted-direction benchmark. Uses a synthetic linear layer and no accounts."""
 
 import json

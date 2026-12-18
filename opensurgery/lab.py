@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """A numerical subset of Python. Source is parsed as data and never executed by Python."""
 
 import ast

@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """Filterable terminal menu. Navigation leaves the search text in the input bar."""
 
 from prompt_toolkit.data_structures import Point

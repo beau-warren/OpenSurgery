@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """Local reproducible weight edits; optional forward-pass validation on a real miniature GPT-2."""
 
 import json

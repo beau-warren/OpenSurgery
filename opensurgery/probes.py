@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """Read-only paired measurements in the patient container."""
 
 import json

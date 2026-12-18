@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """CPU NumPy kernel entry point. Only the isolated notebook runner starts this file."""
 
 import ast

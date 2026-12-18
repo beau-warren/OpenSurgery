@@ -2,7 +2,9 @@
 # Local credentials, models, sessions, notes and developer tools stay out of Git.
 /*
 !/.gitignore
+!/CITATION.cff
 !/LICENSE
+!/NOTICE
 !/README.md
 !/pyproject.toml
 !/opensurgery.sh

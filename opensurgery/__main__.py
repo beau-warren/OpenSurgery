@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """Check the installed release before importing any workbench modules."""
 
 import subprocess

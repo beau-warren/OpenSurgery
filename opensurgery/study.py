@@ -1,3 +1,6 @@
+# Copyright 2026 @beau-warren
+# SPDX-License-Identifier: Apache-2.0
+
 """Session research notebook. Only the host can authorize a measurement or edit."""
 
 import hashlib
