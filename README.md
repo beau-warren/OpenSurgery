@@ -33,6 +33,8 @@ On the first launch, you can add a desktop shortcut. You can also choose `/setti
 
 Press Enter to skip optional credentials during setup. Type `/` or `\` to browse commands. Filter by typing, choose with Enter or a mouse click, and cancel with Esc.
 
+Open `/settings` for the GPU budget, agent limit and research pass cap. Open `/surgeon` for surgeon mode and manual investigation. During a running session, the menu offers `/pause & save checkpoint` and the available live settings. You can still type `/run surgery` to retry work or `/grade evaluation` to finish grading.
+
 Scroll the transcript with the wheel, Page Up or Page Down. Ctrl+Home jumps to the start and End returns to live output. New messages leave your position alone while you read. Use F2 to switch between mouse navigation and native terminal selection for copying. Use `/history` for a summary of saved interviews, investigations and edits.
 
 The transcript shows the surgeon’s questions and explanations in white and the patient’s replies in red. Weight adjustments, measurements and general activity appear in black on light gray. Pause warnings stay bold red.
@@ -73,7 +75,7 @@ Open `/surgeon model`. Choose **Single surgeon** (the default) or **Lead + sub-a
 
 For Gemini, use `/subscriptions` → **Gemini** → **Update API key** for the [Gemini API](https://ai.google.dev/gemini-api/docs/api-key). For subscription access, install [Antigravity CLI](https://antigravity.google/docs/cli/headless/) with streaming JSON input and output, then choose **Subscription sign-in**. Sign in inside the workbench's separate account environment and exit the CLI. Browser handoff requires you to paste each reply and is available only in single mode. Team selection requires a working model catalog. If the catalog is unavailable, check your sign-in and retry.
 
-Open `/agent limit` and enter **0–50** after **Lead +**. The default is **Lead + 4**. With **Lead + 6**, the lead can work alone or use up to six subagents at once. Entering `0` turns off delegation and specialist work. An Ultra lead keeps Ultra reasoning and uses the same automatic research workflow as a single surgeon at Max. Changing the cap preserves the draft, notebook and remaining passes. Single surgeon always works alone.
+Open `/settings` → `/agent limit` and enter **0–50** after **Lead +**. The default is **Lead + 4**. With **Lead + 6**, the lead can work alone or use up to six subagents at once. Entering `0` turns off delegation and specialist work. An Ultra lead keeps Ultra reasoning and uses the same automatic research workflow as a single surgeon at Max. Changing the cap preserves the draft, notebook and remaining passes. Single surgeon always works alone.
 
 During a running team session, press **F4** to adjust the cap while the surgeon works. You can also use `/agent limit` or `/settings` → `/agent limit`. Enter a number, press Enter to review it and press Enter again to confirm. Esc cancels. The new cap applies to new requests. Work underway finishes with its original cap. The GPU keeps running.
 
@@ -89,7 +91,7 @@ If the provider reports overload or rate limiting, or several recoverable failur
 
 The **Agents** line shows active specialists and queued assignments or the lead's current delegation count. **Spawned this request** includes agents that have finished. **Idle** means no surgeon request is active. The GPU can still be working or billing. Use `/history` to compare peak concurrent prompts and elapsed time for patient work, specialist requests and lead requests. These are elapsed research times, including transport and waiting. Validation, billing overhead and approval time are separate.
 
-To change an existing session before resuming it, finish any active rental, then choose `/surgeon mode` → **Saved session**. Select the session and the new mode. This leaves the default for future sessions unchanged. The research record identifies the mode used for design and review.
+To change an existing session before resuming it, finish any active rental, then choose `/surgeon` → `/surgeon mode` → **Saved session**. Select the session and the new mode. This leaves the default for future sessions unchanged. The research record identifies the mode used for design and review.
 
 ## Try a session
 
@@ -104,7 +106,7 @@ To change an existing session before resuming it, finish any active rental, then
    OpenSurgery first downloads missing model files to the local cache for inspection. The header shows **Downloading model weights for inspection** and, when sizes are available, progress across the missing files. The GPU stays off during preparation. The GPU picker appears when the first experiment or interview is ready. **Uploading** means the local files are being transferred to the GPU you approved.
 
 4. Choose a quote and confirm the red launch prompt when ready to incur GPU charges. The quote estimates the first stage. With an integrated surgeon, `/run surgery` interviews the patient as needed, inspects tensor values, masks activations and tries reversible weight changes. If a hypothesis fails, the surgeon explores another approach to your goal. Research continues until you pause, the surgeon has specific edits for you to review, or work cannot continue within the available budget and resources. There is no fixed total number of rounds or prompt pairs. Use `/pause & save checkpoint` to pause. Manual handoff providers still require you to relay their replies.
-5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. Use `/investigate` for individual experiment review.
+5. Read the surgeon's findings, risks, exact tensor ranges, operations and sample values. You can discuss the evidence, continue research, reject the edits, pause, or authorize the listed changes. Use `/surgeon` → `/investigate` for individual experiment review.
 6. After the approved edits, the workbench repeats the supporting round's prompts on the new checkpoint. At **Terminate instance?**, choose **Yes** to release the GPU or **No** to keep working on the same rental. The workbench saves the paper and technical audit locally. At the publication prompt, type `OPEN` to view the paper, press Enter to keep the model local, or type `UPLOAD` to publish to the displayed private Hugging Face repository. You can also use `/publish checkpoint` later.
 
 ### Chat with the original and edited models
@@ -122,7 +124,7 @@ Comparison chat leaves weights and evaluation scores unchanged. For a fair first
 
 Both **Single surgeon** and **Lead + sub-agent team** use the same research notebook, exploratory passes, reversible drafts and verification checks. One surgeon controls the notebook and submits the proposal. With a positive agent cap, a team can also contribute regional experiments and independent reviews. The notebook and pass allowance belong to the study. Adding agents gives them no additional exploratory passes.
 
-Use `/surgeon mode` to select a model. The authors of [Experiment 8](https://github.com/RikiyaT/lm_understand-logs/tree/main/exp8_math) used `gpt-6-astra` at Max. OpenSurgery suggests Max when available for a new single-surgeon selection. To run Ultra alone, choose **Lead + sub-agent team** and set `/agent limit` to `0`. During a team session you can adjust this limit with **F4**.
+Use `/surgeon` → `/surgeon mode` to select a model. The authors of [Experiment 8](https://github.com/RikiyaT/lm_understand-logs/tree/main/exp8_math) used `gpt-6-astra` at Max. OpenSurgery suggests Max when available for a new single-surgeon selection. To run Ultra alone, choose **Lead + sub-agent team** and set `/agent limit` to `0`. During a team session you can adjust this limit with **F4**.
 
 ### Resume a saved session
 
@@ -137,7 +139,7 @@ For a GPU you kept running, choose **Reconnect to running GPU** and then **Conti
 
 Use `/settings` → `/research passes` to choose 10, 25, 50, 100 or 250 passes, or enter a positive whole number under **Custom amount**. The default is 50. The cap counts successful exploratory requests for the current goal and checkpoint. A request can include many prompts and model calls. Changing the cap preserves completed passes. The surgeon can submit a proposal early.
 
-During research, the header shows completed passes and the cap. Press **F6**, choose `/research passes` or open `/settings` → `/research passes` in either single or team mode. Enter the **new total**, press Enter to review, then Enter to save or Esc to cancel. Changing 43/50 to 60 leaves 17 passes. A pass already running finishes first. If the new cap has been reached, the surgeon reviews the findings before starting another exploratory pass. Raising the cap while the decision menu is open leaves that decision with you. Choose **Keep researching** to use the higher total. The setting stays with this session and leaves the GPU budget unchanged.
+During research, the header shows completed passes and the cap. Press **F6** or open `/settings` → `/research passes` in either single or team mode. Enter the **new total**, press Enter to review, then Enter to save or Esc to cancel. Changing 43/50 to 60 leaves 17 passes. A pass already running finishes first. If the new cap has been reached, the surgeon reviews the findings before starting another exploratory pass. Raising the cap while the decision menu is open leaves that decision with you. Choose **Keep researching** to use the higher total. The setting stays with this session and leaves the GPU budget unchanged.
 
 At the cap, discovery stops and the surgeon summarizes the findings, risks and recommendation. Use PgUp to review the evidence. Choose one of two actions.
 
@@ -253,7 +255,7 @@ Credit the original researchers for the methods you use. For claims about your o
 
 The suggested budget is **$5 per rental**. The header shows elapsed time, estimated spend and minutes left at the current rate, including startup, transfers, surgeon review and waiting time. Surgeon API charges are separate. While waiting for your input, OpenSurgery warns after **30 idle minutes** and saves locally and requests shutdown after **one hour**. Activity resets the idle timer.
 
-Use **F3** or `/budget` while a GPU is running, even while the surgeon is working. Enter a new total in USD and confirm it with Enter. Esc cancels. The total includes spending since launch, must exceed current estimated spend, and becomes this session's budget for later rentals. The original launch time and other sessions' defaults stay unchanged.
+Use **F3** or `/settings` → `/GPU budget` while a GPU is running, even while the surgeon is working. Enter a new total in USD and confirm it with Enter. Esc cancels. The total includes spending since launch, must exceed current estimated spend, and becomes this session's budget for later rentals. The original launch time and other sessions' defaults stay unchanged.
 
 When research finishes or you pause, **Terminate instance?** appears in red above the choices. **Yes** requests termination. **No** keeps billing active and opens a menu for continued research, discussion, pausing or shutdown. The original rental budget stays in effect. Ordinary exit, budget exhaustion, the idle cutoff and unrecoverable failures still trigger cleanup.
 

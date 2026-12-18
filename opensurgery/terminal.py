@@ -55,25 +55,17 @@ MENU = [
     "/surgeon",
     "/settings",
     "/surgeon model",
-    "/surgeon mode",
     "/chat with surgeon",
     "/resume surgery session",
-    "/run surgery",
-    "/pause & save checkpoint",
     "/publish checkpoint",
     "/evaluate patient",
     "/chat with patient",
     "/compare patients",
-    "/grade evaluation",
     "/report",
     "/recover GPU",
     "/desktop shortcut",
-    "/investigate",
     "/history",
     "/delete session",
-    "/budget",
-    "/agent limit",
-    "/research passes",
     "/open research paper",
     "/updates",
     "/update engine",
@@ -303,12 +295,15 @@ class Terminal:
                 if self.confirm_visible:
                     self.answers.put(True)
                 return
-            if self.menu.options and self.menu.matches:
+            cmd = menu_label(self.buffer.text)
+            if self.live_command(cmd):
+                self.accept_input(self.buffer.text)
+            elif self.menu.options and self.menu.matches:
                 self.menu.choose(self.menu.index)
             elif (
                 not self.menu.options
                 or not self.waiting
-                or menu_label(self.buffer.text) in {"/pause & save checkpoint", "/quit"}
+                or cmd in {"/pause & save checkpoint", "/quit"}
             ):
                 self.accept_input(self.buffer.text)
 
@@ -556,22 +551,26 @@ class Terminal:
     def editing(self):
         return self.limit_editor[0] if self.limit_editor else None
 
-    def live_commands(self):
+    def live_settings(self):
         if self.mask:
             return ()
-        options = ("/budget",) if self.live_budget else ()
+        options = ("/GPU budget",) if self.live_budget else ()
         if self.live_reviewers:
             options += ("/agent limit",)
         if self.live_passes:
             options += ("/research passes",)
-        if self.live_reviewers or self.live_passes:
-            options += ("/settings",)
         return options
+
+    def live_command(self, cmd):
+        if self.mask:
+            return None
+        if cmd == "/gpu budget":
+            cmd = "/budget"
+        return cmd if self.limit_control(cmd) else None
 
     def filter_menu(self, buffer):
         if self.editing == "/settings":
-            options = [cmd for cmd in self.live_commands() if cmd != "/settings"]
-            self.menu.open(options, buffer.text)
+            self.menu.open(self.live_settings(), buffer.text)
         elif self.limit_editor is not None:
             self.limit_confirm = None
             self.limit_visible = False
@@ -581,13 +580,19 @@ class Terminal:
             choices, default, custom = self.prompt_choices
             title = self.question if self.question == "Terminate instance?" else ""
             if choices and buffer.text.startswith(("/", "\\")):
-                choices = (*choices, *self.live_commands())
+                if self.live_settings():
+                    choices = (*choices, "/settings")
                 title = ""
             self.menu.open(choices, buffer.text if choices else "", default, custom, title=title)
         elif buffer.text.lstrip().startswith(("/", "\\")):
-            options = ("/pause & save checkpoint", "/quit") if self.busy else MENU
+            options = MENU
             if self.busy:
-                options += self.live_commands()
+                options = ("/quit",)
+                if self.live_settings():
+                    options = ("/pause & save checkpoint", "/settings", "/quit")
+            elif menu_label(buffer.text) == "/surgeon mode":
+                # Suppress the misleading /surgeon model match for this typed shortcut.
+                options = ()
             self.menu.open(options, buffer.text)
         else:
             self.menu.open(())
@@ -598,8 +603,7 @@ class Terminal:
 
     def accept_input(self, value):
         self.clear_input()
-        cmd = menu_label(value)
-        if cmd in self.live_commands():
+        if cmd := self.live_command(menu_label(value)):
             self.open_limit(cmd)
             return
         if self.limit_editor is not None:
@@ -636,8 +640,10 @@ class Terminal:
         if command == "/research passes":
             return self.live_passes
         if command == "/settings":
-            return self.live_passes or self.live_reviewers
-        return self.live_reviewers
+            return self.live_passes or self.live_reviewers or self.live_budget
+        if command == "/agent limit":
+            return self.live_reviewers
+        return None
 
     def open_limit(self, command):
         control = self.limit_control(command)
@@ -867,6 +873,9 @@ class Terminal:
         if cmd == "/quit":
             self.shutdown()
         elif cmd in {"/pause", "/pause & save checkpoint"}:
+            if not self.busy:
+                self.say("No session is running. Use /resume surgery session to continue.")
+                return
             self.request_pause()
             if self.waiting:
                 self.answers.put(None)
