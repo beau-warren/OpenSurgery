@@ -24,7 +24,7 @@ Press `/` or `\`, then type to filter. Click or press **Enter** to select. **Esc
 | `/start new surgery` | Create a session and begin research. |
 | `/resume surgery session` | Reopen a session or reconnect to a paused GPU. |
 | `/pause & save checkpoint` | Pause active work and save progress. |
-| `/history` | Review interviews, experiments and edits. |
+| `/history` | Review interviews, experiments, edits and recent errors. |
 | `/delete session` | Remove a session and optionally its unshared model files. |
 | `/surgeon` | Open surgeon settings and research tools. |
 | `/surgeon model` | Choose single or team mode, provider and model. |

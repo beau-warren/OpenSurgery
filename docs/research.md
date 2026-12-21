@@ -68,6 +68,12 @@ Use `/resume surgery session` to check an interrupted rental. If Lambda confirms
 
 With the GPU off, choose `/resume surgery session` and select **Continue research?** → **Yes**. Restarting the GPU opens quotes for approval. Completed measurements and drafts persist locally. The surgeon can reread them after restart. In-memory Python variables disappear on disconnect.
 
+## Troubleshoot uploads
+
+Model uploads can run past 30 minutes while data keeps moving. OpenSurgery stops a file after five minutes without progress or five minutes waiting for final size confirmation. The rental budget still applies. A missed progress update in the header does not cancel a transfer.
+
+Use `/history` to see the last three session errors. The private file `.opensurgery/sessions/<session-id>/errors.json` keeps up to 100 entries. Errors before session selection go to `.opensurgery/errors.json`. Entries include UTC time, operation and error type. Upload failures can also include file number, bytes sent to SSH and elapsed seconds. The log omits prompts, credentials, command arguments and raw error messages.
+
 ## Share a result
 
 Record the model revision, OpenSurgery commit, dataset split, checkpoint hashes and any reused measurements. Cite the original researchers for their methods. Distinguish practice results from independent evaluation. Keep raw session files private.

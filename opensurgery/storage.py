@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -51,6 +52,60 @@ def read(path, default=None):
         return json.loads(path.read_text())
     except FileNotFoundError:
         return default
+
+
+ERROR_METRICS = ("bytes_sent", "file_bytes", "elapsed_seconds", "exit_code", "timeout_seconds",
+                 "errno", "status_code", "file_number", "file_count")
+
+
+def recent_errors(session):
+    path = (session or HOME) / "errors.json"
+    try:
+        if path.is_symlink() or path.stat().st_size > 256 * 1024:
+            return []
+        rows = read(path)
+        if isinstance(rows, list):
+            return [
+                row for row in rows[-100:]
+                if isinstance(row, dict)
+                and all(isinstance(row.get(k), str) for k in ("utc", "stage", "error"))
+                and all(type(row[k]) in (int, float) for k in ERROR_METRICS if k in row)
+            ]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def record_error(session, stage, error, **metrics):
+    """Store only diagnostic fields. Exception text, arguments and locals can contain secrets."""
+    try:
+        if getattr(error, "_opensurgery_logged", False) or getattr(error.__cause__, "_opensurgery_logged", False):
+            return
+        row = dict(utc=time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+                   stage=stage, error=type(error).__name__)
+        trace = error.__traceback__
+        while trace:
+            code = trace.tb_frame.f_code
+            if Path(code.co_filename).parent == Path(__file__).parent:
+                row["location"] = f"{Path(code.co_filename).name}:{trace.tb_lineno} {code.co_name}"
+            trace = trace.tb_next
+        metrics.setdefault("exit_code", getattr(error, "returncode", None))
+        metrics.setdefault("timeout_seconds", getattr(error, "timeout", None))
+        metrics.setdefault("errno", getattr(error, "errno", None))
+        metrics.setdefault("status_code", getattr(error, "code", None))
+        for key in ERROR_METRICS:
+            value = metrics.get(key)
+            if type(value) in (int, float) and -10**18 < value < 10**18:
+                row[key] = value
+        with SAVE_LOCK:
+            if session is not None and not session.is_dir():
+                return
+            path = (session or HOME) / "errors.json"
+            save(path, [*recent_errors(session)[-99:], row])
+            error._opensurgery_logged = True
+    except Exception:
+        # A full disk or a damaged log must never hide the original failure or block shutdown.
+        pass
 
 
 def credentials():

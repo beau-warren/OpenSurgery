@@ -22,6 +22,8 @@ from .storage import (
     lock,
     new_session,
     read,
+    recent_errors,
+    record_error,
     save,
     set_key,
     write_file,
@@ -199,9 +201,14 @@ class Workbench:
                         raise
                     reason = "You cancelled the action. Your progress is saved."
                 except ValueError as error:
+                    record_error(self.session, "rental operation", error)
                     if not (self.staged or (reconnect and self.worker)) or self.ui.rental_ending:
                         raise
                     reason = str(error)
+                except Exception as error:
+                    # Preserve the original failure even if shutdown also fails.
+                    record_error(self.session, "rental operation", error)
+                    raise
                 if self.worker and state.get("gpu") == "Running":
                     self.review_shutdown(state, reason, confirm=not reconnect or bool(reason))
         finally:
@@ -1051,6 +1058,21 @@ class Workbench:
         for step in state["steps"]:
             edit = step["edit"]
             self.ui.say(f"{edit['tensor']} · {edit['op']} · {edit['count']} weights at {weights.location(edit)}")
+        for row in recent_errors(self.session)[-3:]:
+            detail = f"{row['utc']} UTC · {row['stage']} · {row['error']}"
+            if "file_number" in row and "file_count" in row:
+                detail += f" · file {row['file_number']}/{row['file_count']}"
+            if "bytes_sent" in row and "file_bytes" in row:
+                detail += f" · {row['bytes_sent'] / cloud.GIB:.2f}/{row['file_bytes'] / cloud.GIB:.2f} GiB sent"
+            if "elapsed_seconds" in row:
+                detail += f" · {row['elapsed_seconds']}s elapsed"
+            if "timeout_seconds" in row:
+                detail += f" · {row['timeout_seconds']}s timeout"
+            if "exit_code" in row:
+                detail += f" · exit {row['exit_code']}"
+            if "status_code" in row:
+                detail += f" · HTTP {row['status_code']}"
+            self.ui.say("Past error · " + detail, style="class:pause")
 
     def resume(self):
         session = self.pick_session()
@@ -2400,6 +2422,7 @@ class Workbench:
                 self.setup()
             self.offer_desktop_shortcut()
         except (ValueError, OSError) as exc:
+            record_error(None, "setup", exc)
             self.ui.say(str(exc))
         finally:
             self.ui.busy = False
@@ -2421,7 +2444,10 @@ class Workbench:
             except InputCancelled:
                 self.ui.say("Cancelled.")
             except Exception as exc:
+                record_error(self.session, "workbench command", exc)
                 self.ui.say(f"{type(exc).__name__} · {exc}", style="class:pause")
+                if self.session and getattr(exc, "_opensurgery_logged", False):
+                    self.ui.say("See /history for recent session errors.")
                 if self.session and self.state().get("lease"):
                     self.ui.say(
                         "GPU billing may continue. Check Lambda. Use /resume surgery session to "

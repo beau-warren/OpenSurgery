@@ -22,12 +22,13 @@ from pathlib import Path
 
 from . import standby
 from ._version import __version__
-from .storage import SAVE_LOCK, safe_name, save
+from .storage import SAVE_LOCK, record_error, safe_name, save
 
 PACKAGE = Path(__file__).parent.resolve()
 BASE = "https://cloud.lambda.com/api/v1/"
 GIB = 1024**3
 UPLOAD_INTERVAL = 30
+UPLOAD_IDLE_SECONDS = 5 * 60
 DEFAULT_GPU_BUDGET = 5.00
 
 
@@ -235,7 +236,8 @@ def close_lease(session, state, cloud, timeout=180):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Termination unconfirmed. Check Lambda or use /recover GPU.")
                 time.sleep(3)
-    except (OSError, http.client.HTTPException, ValueError, KeyError, RuntimeError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, RuntimeError) as error:
+        record_error(session, "GPU shutdown", error)
         state["gpu"] = "Shutdown unconfirmed"
         save(session / "session.json", state)
         raise
@@ -377,6 +379,10 @@ def monitored(session, state, cloud, on_limit, *, reconnect=False):
             state["mode"] = "GPU decision"
             owned = True
         yield control
+    except Exception as error:
+        if state.get("gpu") == "Booting":
+            record_error(session, "GPU startup", error)
+        raise
     finally:
         control.close()
         if owned and not control.detached:
@@ -761,8 +767,13 @@ class ComparisonChat:
         return answers["original"], answers["edited"], complete
 
 
+class UploadStalled(TimeoutError):
+    """No movement on the SSH stream, including the final write acknowledgement."""
+
+
 class Remote:
     def __init__(self, record, session, identity, *, on_upload=None):
+        self.session = session
         ip = ipaddress.ip_address(record["ip"])
         if ip.version != 4:
             raise ValueError("This worker transport requires an IPv4 instance")
@@ -791,6 +802,7 @@ class Remote:
         self.timeout = 1800
         self.docker = ["docker"]
         self.on_upload = on_upload
+        self.file_number = self.file_count = None
 
     def run(self, args, data=None, timeout=None):
         result = subprocess.run(
@@ -809,11 +821,71 @@ class Remote:
     def copy(self, path, name, *, receive=False):
         if not all(safe_name(part) for part in name.split("/")):
             raise ValueError("Invalid transfer name")
+        if not receive and not name.startswith("build/"):
+            self._send_model_file(path, self.root + "/" + name)
+            return
         remote = self.host + ":" + self.root + "/" + name
         pair = [remote, str(path)] if receive else [str(path), remote]
         subprocess.run(["scp", "-q", *self.opts, *pair], check=True, timeout=self.timeout)
 
+    def _send_model_file(self, path, target):
+        # The SSH pipe applies backpressure when the link stalls. This clock is
+        # independent of both total file duration and the UI's remote stat calls.
+        size = path.stat().st_size
+        dest = shlex.quote(target)
+        command = f'cat > {dest} && test "$(stat -c %s -- {dest})" = {size}'
+        sent = 0
+        started = time.monotonic()
+        deadline = started + UPLOAD_IDLE_SECONDS
+        with path.open("rb") as source, subprocess.Popen(
+            ["ssh", *self.opts, "-T", self.host, command],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+        ) as proc:
+            try:
+                fd = proc.stdin.fileno()
+                os.set_blocking(fd, False)
+                while chunk := source.read(1024 * 1024):
+                    data = memoryview(chunk)
+                    while data:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                            raise UploadStalled("Model upload stalled. No data moved for five minutes.")
+                        try:
+                            written = os.write(fd, data)
+                        except BlockingIOError:
+                            continue
+                        if written:
+                            sent += written
+                            deadline = time.monotonic() + UPLOAD_IDLE_SECONDS
+                            data = data[written:]
+                proc.stdin.close()
+                try:
+                    status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise UploadStalled("The GPU did not confirm the file within five minutes.") from None
+                if status or sent != size:
+                    raise RuntimeError(f"Model upload failed (SSH exit {status}). Check the GPU connection.")
+            except BaseException as error:
+                if proc.poll() is None:
+                    proc.kill()
+                if isinstance(error, Exception):
+                    record_error(
+                        self.session, "upload confirmation" if sent == size else "model upload", error,
+                        file_number=self.file_number, file_count=self.file_count,
+                        bytes_sent=sent, file_bytes=size, elapsed_seconds=int(time.monotonic() - started),
+                        timeout_seconds=UPLOAD_IDLE_SECONDS if isinstance(error, UploadStalled) else None,
+                        exit_code=proc.returncode,
+                    )
+                raise
+
     def prepare(self):
+        try:
+            self._prepare()
+        except Exception as error:
+            record_error(self.session, "GPU worker setup", error)
+            raise
+
+    def _prepare(self):
         deadline = time.monotonic() + 120
         while True:
             try:
@@ -883,12 +955,12 @@ class Remote:
         completed = 0
         next_update = time.monotonic() + UPLOAD_INTERVAL
         with ThreadPoolExecutor(max_workers=1) as pool:
-            for name, path in files.items():
+            for self.file_number, (name, path) in enumerate(files.items(), 1):
                 target = folder + "/" + name
                 transfer = pool.submit(self.copy, path, target)
                 while not wait([transfer], timeout=max(0, next_update - time.monotonic())).done:
                     next_update += UPLOAD_INTERVAL
-                    # SCP writes directly to the destination. Count the in-flight shard too.
+                    # Count bytes that have reached the GPU, including the in-flight shard.
                     try:
                         size = self.run(
                             ["stat", "-c", "%s", self.root + "/" + target], data="", timeout=8
@@ -903,16 +975,21 @@ class Remote:
                 completed += sizes[name]
 
     def stage(self, files, folder="current"):
+        self.file_count = len(files)
         try:
             if self.on_upload:
                 self.on_upload(0)
                 self._upload_files(files, folder)
                 self.on_upload(100)
             else:
-                for name, path in files.items():
+                for self.file_number, (name, path) in enumerate(files.items(), 1):
                     self.copy(path, folder + "/" + name)
             self.run(["chmod", "-R", "u+rwX,go+rX", self.root + "/" + folder])
+        except Exception as error:
+            record_error(self.session, "model upload", error)
+            raise
         finally:
+            self.file_number = self.file_count = None
             if self.on_upload:
                 self.on_upload(None)
 
