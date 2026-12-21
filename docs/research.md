@@ -62,7 +62,9 @@ While waiting for input on a rental, OpenSurgery warns after 30 idle minutes and
 
 To leave a GPU running briefly, choose `/pause & save checkpoint` → **No** at **Terminate instance?** → **Pause and exit · keep GPU running**. Review and confirm the deadline. Keep the host powered on and online. Reopen `/resume surgery session` → **Reconnect to running GPU** before the deadline. The original budget clock continues.
 
-If the host loses contact, check the instance directly in Lambda. **Terminate instance?** → **Yes** requests shutdown. If the session still records a rental, `/recover GPU` requests termination and checks the result. Verify the instance is gone before renting another.
+During startup, OpenSurgery retries temporary connection failures on the same GPU for up to ten minutes. If you see **Shutdown unconfirmed**, check Lambda directly. Billing may continue.
+
+Use `/resume surgery session` to check an interrupted rental. If Lambda confirms the original GPU is active, **Reconnect to running GPU** uploads the saved checkpoint again under the original budget. Choose **Continue research** once the upload finishes. If Lambda confirms shutdown, you can request a new quote. Use `/recover GPU` to request shutdown and verify the result.
 
 With the GPU off, choose `/resume surgery session` and select **Continue research?** → **Yes**. Restarting the GPU opens quotes for approval. Completed measurements and drafts persist locally. The surgeon can reread them after restart. In-memory Python variables disappear on disconnect.
 

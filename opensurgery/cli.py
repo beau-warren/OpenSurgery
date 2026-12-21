@@ -384,6 +384,11 @@ class Workbench:
                 ssh[0],
                 on_limit=self.budget_reached,
                 on_budget=self.set_rental_control,
+                on_boot_retry=lambda error: self.ui.say(
+                    f"Lambda status check failed ({type(error).__name__}). "
+                    "Retrying the same GPU while it boots. Billing may continue.",
+                    style="class:pause",
+                ),
             )
         )
         self.rental_stack.callback(self.ui.set_live_budget, None)
@@ -1050,6 +1055,13 @@ class Workbench:
     def resume(self):
         session = self.pick_session()
         s = read(session / "session.json")
+        if s.get("lease") and not standby.marker(s["lease"]):
+            self.select_session(session, show_history=False)
+            self.check_interrupted_gpu(s)
+            if s["lease"]:
+                if standby.marker(s["lease"]):
+                    self.resume_gpu(s)
+                return
         if not s.get("lease") and s["status"] in (
             "Paused", "Editing", "Comparing", "Planned", "New", "Needs evidence"
         ):
@@ -1075,12 +1087,46 @@ class Workbench:
         self.select_session(session)
         if standby.marker(s.get("lease")):
             self.resume_gpu(s)
-        elif s.get("lease"):
-            self.ui.say("This session has a recorded rental. Use /recover GPU to confirm termination.")
         else:
             self.ui.say(
                 "Session loaded. Use /compare patients, /chat with patient, /evaluate patient or /report."
             )
+
+    def check_interrupted_gpu(self, saved):
+        """Reconcile a recorded launch only when no foreground session owns it."""
+        lease = saved["lease"]
+        if not all(lease.get(k) for k in ("id", "name", "started_at", "hourly_usd", "budget_usd")):
+            self.ui.say("Unresolved rental. Check Lambda and use /recover GPU before renting again.",
+                        style="class:pause")
+            return
+        self.ui.say("Checking the saved rental with Lambda. No new GPU will launch during this check.")
+        client = cloud.Lambda(credentials()["LAMBDA_API_KEY"])
+        with lock(self.session):
+            if self.state() != saved:
+                raise ValueError("This session changed. Reload it before reconnecting.")
+            record = cloud.read_instance(client, lease["id"])
+            status = record["status"]
+            if status == "terminated":
+                cloud.record_termination(self.session, saved)
+                self.ui.say("Lambda confirmed the previous GPU is off. Your checkpoint is saved.")
+                return
+            if record.get("id") != lease["id"] or record.get("name") != lease["name"]:
+                raise ValueError("Lambda returned a different GPU. Check your account before continuing.")
+            if status != "active" or not record.get("ip"):
+                self.ui.say(
+                    f"Lambda reports {status}. Billing may continue. Retry /resume surgery session "
+                    "after the status changes, or use /recover GPU to request shutdown.",
+                    style="class:pause",
+                )
+                return
+            until = standby.deadline(lease, IDLE_SHUTDOWN)
+            if until <= time.time():
+                raise ValueError("The GPU is still running past budget. Use /recover GPU to shut it down.")
+            # A failed startup can leave a partial upload. Re-stage from the local
+            # checkpoint after the user chooses to reconnect, under the original budget.
+            saved["gpu"] = "Running"
+            standby.handoff(self.session, saved, until, staged=False)
+        self.ui.say("Lambda confirmed the original GPU is running. Reconnect to upload the checkpoint again.")
 
     def resume_gpu(self, saved):
         lease = saved["lease"]
@@ -1102,7 +1148,7 @@ class Workbench:
             raise ValueError("The pause has expired or shutdown is underway. Check /recover GPU.")
         keys = credentials()
         client = cloud.Lambda(keys["LAMBDA_API_KEY"])
-        record = client.lookup(lease["id"])
+        record = cloud.read_instance(client, lease["id"])
         if record["status"] == "terminated":
             self.end_paused_gpu(hold)
             return
@@ -1140,7 +1186,7 @@ class Workbench:
                 self.quote = read(self.session / "approved-quote.json", {})
                 self.quote.update(
                     hourly_usd=lease["hourly_usd"], budget_usd=lease["budget_usd"],
-                    transfer_mib_s=lease["transfer_mib_s"],
+                    transfer_mib_s=lease.get("transfer_mib_s", 15),
                 )
                 state["files"] = saved["files"]
                 state["steps"] = saved["steps"]
@@ -2377,7 +2423,10 @@ class Workbench:
             except Exception as exc:
                 self.ui.say(f"{type(exc).__name__} · {exc}", style="class:pause")
                 if self.session and self.state().get("lease"):
-                    self.ui.say("A rental may still be active. Use /recover GPU.")
+                    self.ui.say(
+                        "GPU billing may continue. Check Lambda. Use /resume surgery session to "
+                        "check the rental or /recover GPU to request shutdown.", style="class:pause"
+                    )
                 elif self.session and self.session != previous:
                     self.ui.say(
                         "Session saved. Use /settings to check account access or /run surgery to retry."

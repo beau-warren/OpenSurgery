@@ -56,6 +56,7 @@ GPU_DOTS = {
     "Booting": ("ansibrightyellow", "● "),
     "Running": ("ansibrightgreen", "● "),
     "Terminating": ("ansibrightred", "● "),
+    "Shutdown unconfirmed": ("ansibrightred", "● "),
 }
 MENU = [
     "/start new surgery",

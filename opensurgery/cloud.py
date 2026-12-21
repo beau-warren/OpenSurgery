@@ -2,6 +2,7 @@
 
 import contextlib
 import hashlib
+import http.client
 import ipaddress
 import json
 import math
@@ -190,6 +191,26 @@ def quotes(offers, files, mode, *, edits=(), minutes=15, transfer_mib_s=15):
     return sorted(rows, key=lambda row: (row["total_usd"], -row["gpu_gb"], row["region"]))
 
 
+STATUS_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)
+
+
+def retryable_status_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 429, 500, 502, 503, 504)
+    return isinstance(error, STATUS_ERRORS)
+
+
+def read_instance(client, ident):
+    """Retry only provider status reads. A lost response to a launch is ambiguous."""
+    for attempt in range(3):
+        try:
+            return client.lookup(ident)
+        except STATUS_ERRORS as error:
+            if attempt == 2 or not retryable_status_error(error):
+                raise
+            time.sleep(2 ** attempt)
+
+
 def close_lease(session, state, cloud, timeout=180):
     lease = state.get("lease")
     if not lease:
@@ -202,16 +223,28 @@ def close_lease(session, state, cloud, timeout=180):
                 f"Launch outcome uncertain. Check Lambda for {lease['name']} and reconcile the rental."
             )
         ident = lease["id"] = found[0]["id"]
-    state["gpu"] = "Terminating"
-    save(session / "session.json", state)
-    status = cloud.lookup(ident)["status"]
-    if status not in ("terminating", "terminated"):
-        cloud.terminate(ident)
-    deadline = time.monotonic() + timeout
-    while cloud.lookup(ident)["status"] != "terminated":
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Termination unconfirmed. Recover instance {ident} from the session.")
-        time.sleep(3)
+    try:
+        status = read_instance(cloud, ident)["status"]
+        if status != "terminated":
+            if status != "terminating":
+                cloud.terminate(ident)
+            state["gpu"] = "Terminating"
+            save(session / "session.json", state)
+            deadline = time.monotonic() + timeout
+            while read_instance(cloud, ident)["status"] != "terminated":
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Termination unconfirmed. Check Lambda or use /recover GPU.")
+                time.sleep(3)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, RuntimeError):
+        state["gpu"] = "Shutdown unconfirmed"
+        save(session / "session.json", state)
+        raise
+    record_termination(session, state)
+
+
+def record_termination(session, state):
+    """Archive a confirmed shutdown while holding the session lock."""
+    lease = state["lease"]
     if "started_at" in lease:
         elapsed, cost = rental_cost(lease)
         state.setdefault("rental_history", []).append(
@@ -351,7 +384,8 @@ def monitored(session, state, cloud, on_limit, *, reconnect=False):
 
 
 @contextlib.contextmanager
-def rental(session, state, cloud, quote, ssh_name, *, on_limit=None, on_budget=None):
+def rental(session, state, cloud, quote, ssh_name, *, on_limit=None, on_budget=None,
+           on_boot_retry=None):
     if state.get("lease"):
         raise ValueError("Recover the prior rental before launching")
     if time.time() - quote["timestamp"] > 300:
@@ -383,14 +417,26 @@ def rental(session, state, cloud, quote, ssh_name, *, on_limit=None, on_budget=N
         save(session / "session.json", state)
         budget_control.start_watchdog()
         deadline = time.monotonic() + 600
+        failures = 0
         while time.monotonic() < deadline:
             if budget_control.expired:
                 raise TimeoutError("GPU budget reached during startup")
-            record = cloud.lookup(ident)
+            try:
+                record = cloud.lookup(ident)
+            except STATUS_ERRORS as error:
+                if not retryable_status_error(error):
+                    raise
+                # Continue polling the original launch within its existing deadline.
+                if failures == 0 and on_boot_retry:
+                    on_boot_retry(error)
+                failures += 1
+                time.sleep(min(4 * failures, 16, max(0, deadline - time.monotonic())))
+                continue
+            failures = 0
             if record["status"] == "active" and record.get("ip"):
                 break
             if record["status"] in ("unhealthy", "terminated", "terminating"):
-                raise ValueError("Instance failed during boot")
+                raise ValueError(f"Lambda reported {record['status']} during GPU startup.")
             time.sleep(4)
         else:
             raise TimeoutError("Lambda boot timed out")
