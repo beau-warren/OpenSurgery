@@ -29,6 +29,7 @@ BASE = "https://cloud.lambda.com/api/v1/"
 GIB = 1024**3
 UPLOAD_INTERVAL = 30
 UPLOAD_IDLE_SECONDS = 5 * 60
+RECONNECT_DELAYS = (2, 5, 10, 20, 30)
 DEFAULT_GPU_BUDGET = 5.00
 
 
@@ -201,15 +202,15 @@ def retryable_status_error(error):
     return isinstance(error, STATUS_ERRORS)
 
 
-def read_instance(client, ident):
+def read_instance(client, ident, *, delays=(1, 2)):
     """Retry only provider status reads. A lost response to a launch is ambiguous."""
-    for attempt in range(3):
+    for attempt in range(len(delays) + 1):
         try:
             return client.lookup(ident)
         except STATUS_ERRORS as error:
-            if attempt == 2 or not retryable_status_error(error):
+            if attempt == len(delays) or not retryable_status_error(error):
                 raise
-            time.sleep(2 ** attempt)
+            time.sleep(delays[attempt])
 
 
 def close_lease(session, state, cloud, timeout=180):
@@ -224,15 +225,32 @@ def close_lease(session, state, cloud, timeout=180):
                 f"Launch outcome uncertain. Check Lambda for {lease['name']} and reconcile the rental."
             )
         ident = lease["id"] = found[0]["id"]
+
+    def shutdown_status():
+        record = read_instance(cloud, ident, delays=RECONNECT_DELAYS)
+        if record.get("id", ident) != ident or (
+            lease.get("name") and record.get("name", lease["name"]) != lease["name"]
+        ):
+            raise ValueError("Unexpected GPU identity during shutdown. Check Lambda.")
+        return record["status"]
+
     try:
-        status = read_instance(cloud, ident)["status"]
-        if status != "terminated":
-            if status != "terminating":
+        status = shutdown_status()
+        if status not in ("terminated", "terminating"):
+            try:
                 cloud.terminate(ident)
+            except STATUS_ERRORS as error:
+                # A lost acknowledgement may mean the request already succeeded.
+                if not retryable_status_error(error):
+                    raise
+                status = shutdown_status()
+                if status not in ("terminating", "terminated"):
+                    raise
+        if status != "terminated":
             state["gpu"] = "Terminating"
             save(session / "session.json", state)
             deadline = time.monotonic() + timeout
-            while read_instance(cloud, ident)["status"] != "terminated":
+            while shutdown_status() != "terminated":
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Termination unconfirmed. Check Lambda or use /recover GPU.")
                 time.sleep(3)
@@ -771,9 +789,19 @@ class UploadStalled(TimeoutError):
     """No movement on the SSH stream, including the final write acknowledgement."""
 
 
+class PatientConnectionLost(RuntimeError):
+    """The read-only patient stream ended without returning a complete response."""
+
+
+class SSHDisconnected(RuntimeError):
+    """OpenSSH could not maintain the connection to the worker."""
+
+
 class Remote:
     def __init__(self, record, session, identity, *, on_upload=None):
         self.session = session
+        self.instance_id = record["id"]
+        self.on_reconnect = None
         ip = ipaddress.ip_address(record["ip"])
         if ip.version != 4:
             raise ValueError("This worker transport requires an IPv4 instance")
@@ -815,6 +843,8 @@ class Remote:
         if result.returncode:
             command = args[2:] if args[:2] == ["sudo", "-n"] else args
             label = " ".join(command[:2]) if command[0] == "docker" else command[0]
+            if result.returncode == 255:
+                raise SSHDisconnected(f"Remote {label} lost its SSH connection.")
             raise RuntimeError(f"Remote {label} failed ({result.returncode}): " + result.stderr[-600:])
         return result.stdout
 
@@ -993,7 +1023,7 @@ class Remote:
             if self.on_upload:
                 self.on_upload(None)
 
-    def container(self, folder, script, write=False, *, comparison=False):
+    def container(self, folder, script, write=False, *, comparison=False, name=None):
         mount = self.root + "/" + folder + ":/patient:" + ("rw" if write else "ro")
         args = [
             *self.docker,
@@ -1012,6 +1042,8 @@ class Remote:
             "-v",
             mount,
         ]
+        if name:
+            args.extend(["--name", name])
         if comparison:
             if write or script != "patient.py" or folder != "current":
                 raise ValueError("Comparison requires read-only original and edited checkpoints")
@@ -1042,7 +1074,7 @@ class Remote:
             try:
                 yield proc
             finally:
-                with contextlib.suppress(BrokenPipeError):
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                     proc.stdin.close()
                 try:
                     proc.wait(timeout=10)
@@ -1063,23 +1095,88 @@ class Remote:
 
             yield ComparisonChat(send, events)
 
+    def recover_patient(self, client, lease, files, name):
+        """Verify the original rental before replacing this read-only patient worker."""
+        if lease["id"] != self.instance_id:
+            raise RuntimeError("The GPU rental changed. Patient retry cancelled.")
+        try:
+            record = client.lookup(self.instance_id)
+        except STATUS_ERRORS as error:
+            if not retryable_status_error(error):
+                raise
+            raise PatientConnectionLost("Lambda status unavailable.") from error
+        if (
+            record.get("id") != self.instance_id or record.get("name") != lease["name"]
+            or record.get("status") != "active" or f"ubuntu@{record.get('ip')}" != self.host
+        ):
+            raise RuntimeError("Lambda could not confirm the same active GPU. Patient retry cancelled.")
+        # A retry requires the host key pinned during setup, even if the file vanished.
+        self.opts = ["StrictHostKeyChecking=yes" if opt == "StrictHostKeyChecking=accept-new"
+                     else opt for opt in self.opts]
+        try:
+            self.verify_checkpoint(files)
+            # SSH can die minutes before Docker notices. Release only this stream's
+            # disposable container so a second copy cannot consume the same VRAM.
+            lookup = [*self.docker, "ps", "-aq", "--filter", f"name=^/{name}$"]
+            if self.run(lookup, timeout=25).strip():
+                try:
+                    self.run([*self.docker, "stop", "--time", "5", name], timeout=25)
+                except RuntimeError:
+                    # The old worker can exit on its own between ps and stop.
+                    if self.run(lookup, timeout=25).strip():
+                        raise
+        except (SSHDisconnected, subprocess.TimeoutExpired) as error:
+            raise PatientConnectionLost("GPU unavailable during patient recovery.") from error
+        except ValueError as error:
+            # The notebook treats ValueError as a correctable input. A failed
+            # integrity check must stop the stream before it can take more work.
+            raise RuntimeError("The patient checkpoint could not be verified. Retry cancelled.") from error
+
     @contextlib.contextmanager
     def _patient_stream(self, script, timeout):
-        with self._patient_process(self.container("current", script)) as proc:
+        name = "opensurgery-patient-" + uuid.uuid4().hex
+        args = self.container("current", script, name=name)
+        with contextlib.ExitStack() as stack:
+            proc = stack.enter_context(self._patient_process(args))
+
             def request(payload):
-                proc.stdin.write(json.dumps(payload, allow_nan=False) + "\n")
-                proc.stdin.flush()
+                nonlocal proc
+                message = json.dumps(payload, allow_nan=False) + "\n"
                 wait = timeout
                 spec = payload.get("forward")
                 if spec and spec.get("type") == "generate":
                     rows = len(spec["inputs"]) * (2 if spec["model"] == "both" else 1)
                     wait = max(wait, 60 + rows * spec["max_tokens"] // 10)
-                if not select.select([proc.stdout], [], [], wait)[0]:
-                    raise TimeoutError("Patient inference timed out")
-                line = proc.stdout.readline()
-                if not line:
-                    raise RuntimeError("Isolated patient process exited")
-                return json.loads(line)
+                for attempt, delay in enumerate((0, *RECONNECT_DELAYS)):
+                    if attempt:
+                        try:
+                            self.on_reconnect(name, attempt, delay)
+                        except PatientConnectionLost:
+                            continue
+                        proc = stack.enter_context(self._patient_process(args))
+                    try:
+                        proc.stdin.write(message)
+                        proc.stdin.flush()
+                        if not select.select([proc.stdout], [], [], wait)[0]:
+                            raise TimeoutError("Patient inference timed out")
+                        line = proc.stdout.readline()
+                        if line.endswith("\n"):
+                            return json.loads(line)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    stack.close()
+                    if proc.returncode not in (0, 255, None):
+                        error = RuntimeError(f"Patient worker exited with code {proc.returncode}.")
+                        record_error(self.session, "patient worker", error, exit_code=proc.returncode)
+                        raise error
+                    error = PatientConnectionLost("Patient connection interrupted.")
+                    record_error(self.session, "patient connection", error, exit_code=proc.returncode)
+                    if not self.on_reconnect:
+                        raise error
+                raise PatientConnectionLost(
+                    "Could not reconnect to the patient. Completed work is saved. Check Lambda and "
+                    "your connection before continuing."
+                )
 
             yield request
 

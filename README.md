@@ -108,7 +108,7 @@ You can chat after the first saved edit, before uploading to Hugging Face. Choos
 2. **Check for side effects.** In comparison mode, type `/reset` to clear both histories. Try *“What is 7 × 8?”* to check unrelated arithmetic.
 3. **Finish.** Press **Enter** on an empty line. Choose **Yes** at **Terminate instance?** to request shutdown. **No** keeps billing active.
 
-> If **Terminating** persists, check Lambda and use `/recover GPU` to retry shutdown.
+> If the patient connection drops during research, interviews or single-model chat, OpenSurgery [retries on the same GPU](docs/research.md#connection-recovery). Billing continues. If **Shutdown unconfirmed** appears or **Terminating** persists, check Lambda and use `/recover GPU`.
 
 ## <a name="install"></a>![Install](assets/readme/install.svg)
 

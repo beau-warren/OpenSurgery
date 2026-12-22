@@ -177,6 +177,36 @@ class Workbench:
     def remote(self, instance, session, identity):
         return cloud.Remote(instance, session, identity, on_upload=self.update_upload)
 
+    def enable_patient_recovery(self, client):
+        control = self.rental_control
+        worker = self.worker
+
+        def check_active():
+            if self.ui.paused.is_set() or self.ui.closing.is_set() or self.ui.rental_ending:
+                raise InputCancelled("Patient retry cancelled.")
+            if (
+                self.worker is not worker or self.rental_control is not control
+                or control.state.get("lease") is not control.lease or control.state["gpu"] != "Running"
+                or control.expired or control.detached
+                or time.monotonic() >= control.deadline(control.lease["budget_usd"])
+            ):
+                raise RuntimeError("The original rental is no longer available for patient retries.")
+
+        def reconnect(name, attempt, delay):
+            check_active()
+            self.ui.say(
+                f"Patient connection lost · retry {attempt}/{len(cloud.RECONNECT_DELAYS)} in {delay}s. "
+                "Checking the same GPU and model before retrying. Billing continues.",
+                style="class:pause",
+            )
+            self.ui.paused.wait(delay)
+            check_active()
+            worker.recover_patient(client, control.lease, hub.current_files(control.state), name)
+            check_active()
+            self.ui.say("GPU and checkpoint verified. Retrying the unfinished patient request.")
+
+        worker.on_reconnect = reconnect
+
     @contextmanager
     def rental_scope(self, state, *, reconnect=False, allow_launch=True):
         """Share one rental and launch decision across all stages of a command."""
@@ -200,7 +230,7 @@ class Workbench:
                     if not self.worker or self.ui.rental_ending:
                         raise
                     reason = "You cancelled the action. Your progress is saved."
-                except ValueError as error:
+                except (ValueError, cloud.PatientConnectionLost) as error:
                     record_error(self.session, "rental operation", error)
                     if not (self.staged or (reconnect and self.worker)) or self.ui.rental_ending:
                         raise
@@ -333,7 +363,7 @@ class Workbench:
                     confirm = True
             except InputCancelled:
                 confirm = True
-            except ValueError as error:
+            except (ValueError, cloud.PatientConnectionLost) as error:
                 reason = str(error)
                 confirm = True
 
@@ -401,6 +431,7 @@ class Workbench:
         self.rental_stack.callback(self.ui.set_live_budget, None)
         self.ui.rental_active = True
         self.worker = self.remote(instance, self.session, ssh[1])
+        self.enable_patient_recovery(client)
         if self.ui.paused.is_set():
             return None
         self.worker.prepare()
@@ -1205,6 +1236,7 @@ class Workbench:
                 self.rental_stack.callback(self.ui.set_live_budget, None)
                 self.ui.rental_active = True
                 self.worker = worker
+                self.enable_patient_recovery(client)
                 self.quote = read(self.session / "approved-quote.json", {})
                 self.quote.update(
                     hourly_usd=lease["hourly_usd"], budget_usd=lease["budget_usd"],
